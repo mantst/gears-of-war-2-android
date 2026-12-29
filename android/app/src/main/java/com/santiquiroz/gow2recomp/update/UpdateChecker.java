@@ -20,7 +20,7 @@ import java.nio.charset.StandardCharsets;
  */
 public final class UpdateChecker {
     static final String RELEASE_URL =
-            "https://api.github.com/repos/santiquiroz/gears-of-war-2-pc-port/releases/latest";
+            "https://api.github.com/repos/mantst/gears-of-war-2-pc-port/releases/latest";
     static final long CHECK_INTERVAL_MS = 12L * 60 * 60 * 1000;
     static final int TIMEOUT_MS = 8000;
 

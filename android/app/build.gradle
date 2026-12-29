@@ -101,7 +101,8 @@ android {
     ndkVersion = '30.0.14904198'
 
     defaultConfig {
-        applicationId = 'com.santiquiroz.gow2recomp'
+        // The fork's own id, so it installs next to the original app; the Java package stays the original one.
+        applicationId = 'io.github.mantst.gow2'
         minSdk = 29
         targetSdk = 36
         versionCode = portVersionCode

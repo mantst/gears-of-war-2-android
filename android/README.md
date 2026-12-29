@@ -23,9 +23,9 @@ own extracted copy of the game and the app copies it into its storage on the pho
 `Gow2Activity` extends `SDLActivity`:
 
 1. Before any native library loads it sets `HOME` and `XDG_DATA_HOME` to the app's files folder
-   (`Android/data/com.santiquiroz.gow2recomp/files`; ReXGlue keeps user data in
+   (`Android/data/io.github.mantst.gow2/files`; ReXGlue keeps user data in
    `$XDG_DATA_HOME/<app name>`) and `TMPDIR` to its cache folder (Android has no `/tmp`).
-2. If `default.xex` is not in `Android/data/com.santiquiroz.gow2recomp/files/game`, it shows a
+2. If `default.xex` is not in `Android/data/io.github.mantst.gow2/files/game`, it shows a
    setup screen instead of SDL's surface; while that surface is detached SDL never starts its
    native thread. The player picks the folder of their extracted game (Storage Access Framework)
    and the app copies it, with progress, into `files/game.incoming` and then renames that to
@@ -92,7 +92,7 @@ and the Windows `rexruntime.dll`) and rebuild and relink them.
 
 ```sh
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.santiquiroz.gow2recomp/.Gow2Activity
+adb shell am start -n io.github.mantst.gow2/com.santiquiroz.gow2recomp.Gow2Activity
 adb logcat -s Gow2Shell Gow2Activity SDL
 ```
 
@@ -101,7 +101,7 @@ Debug builds also accept two launch extras for unattended runs; release builds i
 tested, and `SHOW_WHEN_LOCKED` shows the activity over a locked screen and turns the screen on:
 
 ```sh
-adb shell am start -n com.santiquiroz.gow2recomp/.Gow2Activity \
+adb shell am start -n io.github.mantst.gow2/com.santiquiroz.gow2recomp.Gow2Activity \
     --ez com.santiquiroz.gow2recomp.extra.SKIP_GAME_SETUP true \
     --ez com.santiquiroz.gow2recomp.extra.SHOW_WHEN_LOCKED true
 ```
@@ -395,7 +395,7 @@ The gear opens the Device Options menu, whose Touch tab holds
 the `gow2_touch_*` settings. ImGui takes touches like a mouse there
 (patch 0007 turns a quick tap into a click), and the game's pad reads
 neutral while the menu is open. Saving writes `gow2.toml` in
-`Android/data/com.santiquiroz.gow2recomp/files`, beside the `logs` folder.
+`Android/data/io.github.mantst.gow2/files`, beside the `logs` folder.
 A keyboard or mouse found at launch makes `mnk_mode` / `mnk_mouse` that
 launch's default value instead of a changed one, so saving does not keep
 them for a later launch without the device.

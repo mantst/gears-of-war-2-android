@@ -53,7 +53,7 @@ $UpnpInvalidArrayIndex = 713
 $UpnpNoSuchEntry = 714
 $UpnpConflictInMapping = 718
 $UpnpOnlyPermanentLeases = 725
-$AndroidConfigDir = '/sdcard/Android/data/com.santiquiroz.gow2recomp/files/'
+$AndroidConfigDir = '/sdcard/Android/data/io.github.mantst.gow2/files/'
 $DottedQuadPattern = '^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$'
 $ScriptPath = $PSCommandPath
 # Under RecompLauncher the state stays in its data folder; the scheduled -Stop has no such variable and

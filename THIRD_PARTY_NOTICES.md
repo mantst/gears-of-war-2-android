@@ -201,6 +201,8 @@ TinySHA1, the SDL3 Android project template) apply to the APK as well.
 - {fmt}.
 - spdlog.
 - SIMDe.
+- The BC texture format patch of libadrenotools (`src/bcenabler.cpp`, adapted; BSD-2-Clause, see
+  "libadrenotools and linkernsbypass" below).
 
 ### libSDL3.so
 

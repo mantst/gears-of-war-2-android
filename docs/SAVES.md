@@ -31,7 +31,7 @@ Steam Deck, the Game Mode launcher. For the saves, use one of the routes below.
 
 | | Windows | Android |
 |---|---|---|
-| Saves, profile settings, achievements (user data root) | `%LOCALAPPDATA%\GearsOfWar2PC\user` | `/storage/emulated/0/Android/data/com.santiquiroz.gow2recomp/files/gow2` |
+| Saves, profile settings, achievements (user data root) | `%LOCALAPPDATA%\GearsOfWar2PC\user` | `/storage/emulated/0/Android/data/io.github.mantst.gow2/files/gow2` |
 | Cache (shader cache, edited Coalesced copies; rebuilt when missing) | `%LOCALAPPDATA%\GearsOfWar2PC\cache` | `.../files/gow2/cache` (inside the user data root) |
 | Settings (`gow2.toml`) | next to `gow2.exe` | `.../files/gow2.toml` |
 | Logs | `logs\` next to `gow2.exe` | `.../files/logs` |
@@ -219,7 +219,7 @@ Moving a save by USB (close the game on both devices first; copy the target's fo
 before overwriting it). From PowerShell on the PC:
 
 ```powershell
-$phone = '/storage/emulated/0/Android/data/com.santiquiroz.gow2recomp/files/gow2'
+$phone = '/storage/emulated/0/Android/data/io.github.mantst.gow2/files/gow2'
 $pc = "$env:LOCALAPPDATA\GearsOfWar2PC\user"   # or your gow2_save_dir folder
 
 # PC -> phone
@@ -233,7 +233,7 @@ first, or it rewrites the `/storage/...` path into a Windows path. The same `And
 also visible over a USB file transfer (MTP) connection from Windows Explorer.
 
 To use `gow2_save_dir` on the phone, put a `gow2.toml` with that line in
-`.../com.santiquiroz.gow2recomp/files/` (see the Syncthing note above for what works there today).
+`.../io.github.mantst.gow2/files/` (see the Syncthing note above for what works there today).
 
 ## Sources
 

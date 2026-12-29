@@ -109,7 +109,7 @@ the next build without a warning; the release zip is not affected. The command l
 `gow2.toml`.
 
 On Android, put a `gow2.toml` in the app's files folder,
-`/sdcard/Android/data/com.santiquiroz.gow2recomp/files/` (the runtime reads
+`/sdcard/Android/data/io.github.mantst.gow2/files/` (the runtime reads
 its config there; reach it with `adb push` or a USB file transfer from
 Windows Explorer). For System Link it needs one line:
 
@@ -207,9 +207,9 @@ side can host; a PC copy hosts only from a path with the inbound firewall rule (
 the second player's sticks did nothing until they held LB for the objectives prompt.
 
 A script can drive the phone without touching the screen: put
-`gow2_test_input = "/storage/emulated/0/Android/data/com.santiquiroz.gow2recomp/files/pad.txt"`
+`gow2_test_input = "/storage/emulated/0/Android/data/io.github.mantst.gow2/files/pad.txt"`
 in the phone's `gow2.toml`, then write pad lines to that file with
-`adb shell "echo 'A' > /sdcard/Android/data/com.santiquiroz.gow2recomp/files/pad.txt"`
+`adb shell "echo 'A' > /sdcard/Android/data/io.github.mantst.gow2/files/pad.txt"`
 (format in `src/gow2_test_input.h`; an empty line releases everything).
 Hold a menu direction only briefly, or the menu repeats it.
 Time the hold on the phone in one adb call, with `<files>` replaced by

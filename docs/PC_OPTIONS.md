@@ -74,7 +74,7 @@ Only the rows you changed are written into your `gow2.toml`:
 `%LOCALAPPDATA%\GearsOfWar2PC\gow2.toml` on Windows, `~/.config/gow2/gow2.toml`
 on Linux (a `portable.txt` file next to the executable keeps it there instead).
 On Android the file is
-`Android/data/com.santiquiroz.gow2recomp/files/gow2.toml`. Every comment in
+`Android/data/io.github.mantst.gow2/files/gow2.toml`. Every comment in
 the file is kept. Windows paths are written as literal strings.
 
 A build from source and the release zip ship `config/gow2.toml` as
