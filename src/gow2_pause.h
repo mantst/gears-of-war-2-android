@@ -13,5 +13,8 @@ void SetAway(bool away);
 void RunBriefly();
 // On the engine thread at the start of a frame. Returns once the game may run; true after a pause.
 bool WaitWhilePaused();
+// Whether the level should stand still because its picture is still being prepared behind a loading screen.
+// It has to go on drawing, so this is not a pause. Never in a network game.
+bool WaitsForPicture();
 
 }  // namespace rex::glue::pause

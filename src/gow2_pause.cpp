@@ -81,15 +81,9 @@ void RunBriefly() {
   Change([] { g_run_until = Clock::now() + std::chrono::seconds(5); });
 }
 
+bool WaitsForPicture() { return rex::ui::LoadingHeld() && !InNetworkSession(); }
+
 bool WaitWhilePaused() {
-  // No game frame reaches the screen then, so the loading text has to be asked for.
-  if (rex::ui::LoadingHeld()) {
-    static Clock::time_point next{};
-    if (const auto now = Clock::now(); now >= next) {
-      next = now + std::chrono::milliseconds(150);
-      RedrawMenu();
-    }
-  }
   std::unique_lock lock(g_mutex);
   if (!Wanted()) return false;
   if (InNetworkSession()) {

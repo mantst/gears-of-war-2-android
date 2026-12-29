@@ -39,6 +39,8 @@ REX_HOOK_RAW(sub_824A2EA0) {
   static bool after_pause = false;
   if (after_pause && ctx.f1.f64 > 0.1) ctx.f1.f64 = 1.0 / 30.0;
   after_pause = rex::glue::pause::WaitWhilePaused();
+  // Half a millisecond instead of none: the game divides by the length of a frame.
+  if (rex::glue::pause::WaitsForPicture() && ctx.f1.f64 > 0.0005) ctx.f1.f64 = 0.0005;
   rex::glue::RunEngineTickListeners(ctx, base);
   __imp__sub_824A2EA0(ctx, base);
 }

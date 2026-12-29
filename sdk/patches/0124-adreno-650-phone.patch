@@ -460,10 +460,18 @@ index a6993832..59ab7536 100644
  
  #if defined(REX_HAS_FIDELITYFX_SDK)
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 988baa15..34d3743f 100644
+index 988baa15..c4c9d8cf 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
-@@ -23,12 +23,28 @@
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstring>
+ 
+ #include <rex/assert.h>
+@@ -23,12 +24,43 @@
  #include <rex/logging.h>
  #include <rex/perf/counter.h>
  #include <rex/platform.h>
@@ -478,11 +486,26 @@ index 988baa15..34d3743f 100644
  
 +namespace {
 +
-+// Silence while the picture waits behind a loading screen: the new level is already running, but nobody
-+// sees it yet. The game's sound goes on, so it is still in step afterwards. Stepped once per frame of
-+// 5.3 ms: about 40 ms down, 340 ms up, which avoids clicks. Audio thread only.
++float loading_fade = 1.0f;
++
++// While the picture waits behind a loading screen the sound fades out and its frames then wait as well,
++// so speech at the start of a level is not lost. Not for ever: something in the game could be waiting for
++// a sound to end. Audio thread only, like the fade.
++bool HoldForLoading() {
++  using Clock = std::chrono::steady_clock;
++  static Clock::time_point since{};
++  if (!ui::LoadingHeld()) {
++    since = {};
++    return false;
++  }
++  if (loading_fade > 0.0f) return false;
++  if (since == Clock::time_point{}) since = Clock::now();
++  return Clock::now() - since < std::chrono::seconds(10);
++}
++
++// Stepped once per frame of 5.3 ms: about 40 ms down, 340 ms up, which avoids clicks.
 +float LoadingFade() {
-+  static float level = 1.0f;
++  float& level = loading_fade;
 +  level = ui::LoadingHeld() ? std::max(level - 1.0f / 8, 0.0f) : std::min(level + 1.0f / 64, 1.0f);
 +  return level;
 +}
@@ -492,16 +515,16 @@ index 988baa15..34d3743f 100644
  SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
      : AudioDriver(memory), semaphore_(semaphore) {}
  
-@@ -184,7 +200,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -184,7 +216,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
    while (additional_amount > 0) {
      static uint32_t sdl_callback_count = 0;
      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
 -    if (driver->frames_queued_.empty()) {
-+    if (driver->frames_queued_.empty() || REXCVAR_GET(audio_hold)) {
++    if (driver->frames_queued_.empty() || REXCVAR_GET(audio_hold) || HoldForLoading()) {
        if (sdl_callback_count < 10) {
          REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
          sdl_callback_count++;
-@@ -198,17 +214,18 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -198,17 +230,18 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
      } else {
        auto buffer = driver->frames_queued_.front();
        driver->frames_queued_.pop();

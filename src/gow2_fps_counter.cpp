@@ -113,22 +113,6 @@ std::optional<FrameReading> PictureReading() {
   return latest;
 }
 
-// The game has already faded its loading screen out when the port waits for a new scene's shaders.
-void DrawLoading(const ImGuiIO& io) {
-  static constexpr const char* kSteps[] = {"Loading", "Loading.", "Loading..", "Loading..."};
-  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch()).count();
-  ImFont* font = ImGui::GetFont();
-  const float size = io.DisplaySize.y * 0.05f;
-  // Placed by the longest text, so it stands still while the dots change.
-  const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, kSteps[3]);
-  const ImVec2 pos((io.DisplaySize.x - extent.x) * 0.5f, io.DisplaySize.y * 0.86f);
-  ImDrawList* list = ImGui::GetForegroundDrawList();
-  const char* text = kSteps[(ms / 400) % 4];
-  list->AddText(font, size, ImVec2(pos.x + 1.0f, pos.y + 1.0f), kShadowColour, text);
-  list->AddText(font, size, pos, kTextColour, text);
-}
-
 class FpsCounter final : public rex::ui::ImGuiDialog {
  public:
   explicit FpsCounter(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
@@ -142,7 +126,6 @@ class FpsCounter final : public rex::ui::ImGuiDialog {
   void OnDraw(ImGuiIO& io) override {
     // The launcher draws before the runtime exists.
     if (!rex::Runtime::instance() || io.DisplaySize.y <= 0) return;
-    if (rex::ui::LoadingHeld()) DrawLoading(io);
     if (!REXCVAR_GET(gow2_show_fps)) return;
     const auto reading = PictureReading();
     if (reading) DrawReading(io, *reading);
