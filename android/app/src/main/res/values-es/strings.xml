@@ -56,4 +56,17 @@
     <string name="update_check_now">Buscar actualizaciones</string>
     <string name="update_checking">Buscando actualizaciones…</string>
     <string name="update_check_failed">No se pudo buscar actualizaciones.</string>
+    <string name="setup_gamepad_tip">Consejo: juega con un mando si puedes. El juego pide a menudo tres botones a la vez, algo difícil en una pantalla táctil. Los botones táctiles se pueden mover en Opciones del dispositivo &gt; Táctil.</string>
+    <string name="phone_notice_title">Este teléfono no se ha probado</string>
+    <string name="phone_notice_snapdragon">El juego puede funcionar bien aquí, o puede ir lento, cerrarse o mostrar gráficos rotos.</string>
+    <string name="phone_notice_other">Este teléfono no parece tener un chip Snapdragon. Jugadores del port original cuentan que el juego a menudo se cierra, va lento o muestra gráficos rotos en MediaTek, Exynos y otros chips.</string>
+    <string name="phone_notice_tested">Esta versión se probó en el POCO F3 (Snapdragon 870) y el OnePlus 10T (Snapdragon 8+ Gen 1).\n\nPuedes continuar y probarlo. La copia del juego ocupa varios GB. Si algo falla, usa Informar de un problema en Opciones del dispositivo &gt; Sistema.</string>
+    <string name="phone_notice_continue">Continuar</string>
+    <string name="report_title">Informar de un problema</string>
+    <string name="report_explanation">1. Compartir último registro: guarda el archivo o envíatelo. Lo acompañan el modelo del teléfono, el chip, la versión de Android y el driver de GPU.\n\n2. Abrir la página de informes: GitHub se abre con estos datos y las líneas importantes del registro ya puestas. Describe el problema y envíalo. Necesitas una cuenta de GitHub y los informes son públicos.\n\nNo se envía nada hasta que lo envíes tú. Si jugaste en línea, un registro compartido puede contener direcciones de red; la página de informes no las incluye.</string>
+    <string name="report_open_page">Abrir la página de informes</string>
+    <string name="report_cancel">Cancelar</string>
+    <string name="report_what_happened">¿Qué pasó?</string>
+    <string name="report_where">¿En qué parte del juego? ¿Pasa siempre?</string>
+    <string name="launch_gpu_driver_last">Último inicio del juego: %1$s</string>
 </resources>

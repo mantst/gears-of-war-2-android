@@ -38,6 +38,8 @@ public class Gow2Activity extends SDLActivity
     static final String EXTRA_SKIP_GAME_SETUP = "com.santiquiroz.gow2recomp.extra.SKIP_GAME_SETUP";
     static final String EXTRA_SHOW_WHEN_LOCKED = "com.santiquiroz.gow2recomp.extra.SHOW_WHEN_LOCKED";
     static final String EXTRA_LAUNCH_OPTIONS = "com.santiquiroz.gow2recomp.extra.LAUNCH_OPTIONS";
+    // Shows the untested-phone notice on any phone, to check it on a tested one.
+    static final String EXTRA_PHONE_NOTICE = "com.santiquiroz.gow2recomp.extra.PHONE_NOTICE";
     private static final String TAG = "Gow2Activity";
     private static final int REQUEST_GAME_FOLDER = 0x6702;
     private static final int REQUEST_GAME_ISO = 0x6703;
@@ -69,11 +71,18 @@ public class Gow2Activity extends SDLActivity
         }
         UpdateChecker.refreshIfStale(getApplicationContext(), BuildConfig.VERSION_NAME);
         UpdateInfo pendingUpdate = UpdateChecker.pendingUpdate(this, BuildConfig.VERSION_NAME);
-        if (pendingUpdate != null && !isFinishing()) {
+        boolean phoneNotice = PhoneNotice.isNeeded(this) || getIntent().getBooleanExtra(EXTRA_PHONE_NOTICE, false);
+        if (pendingUpdate != null || phoneNotice) {
             // SDL starts the game as soon as its surface is on screen: keep it off until the
             // dialog is answered, or the game runs behind the dialog and under the next screen.
             setContentView(new View(this));
-            showUpdateDialog(pendingUpdate, () -> continueLaunch(previousLaunchCrashed, true));
+            Runnable launch = () -> continueLaunch(previousLaunchCrashed, true);
+            Runnable afterUpdate = phoneNotice ? () -> PhoneNotice.show(this, launch) : launch;
+            if (pendingUpdate != null) {
+                showUpdateDialog(pendingUpdate, afterUpdate);
+            } else {
+                afterUpdate.run();
+            }
         } else {
             continueLaunch(previousLaunchCrashed, false);
         }
@@ -206,6 +215,16 @@ public class Gow2Activity extends SDLActivity
             Log.w(TAG, "could not restart the game", e);
             return false;
         }
+    }
+
+    /** Called by the game's menu (gow2_android_devices.cpp): Report a problem. */
+    @SuppressWarnings("unused")
+    public void reportProblem() {
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                ProblemReport.show(this, paths.dataDir());
+            }
+        });
     }
 
     /**

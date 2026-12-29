@@ -237,6 +237,22 @@ bool RestartApp() {
   return started;
 }
 
+bool ShowProblemReport() {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (env == nullptr || env->PushLocalFrame(8) != JNI_OK) return false;
+  bool shown = false;
+  if (jobject activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+    jmethodID report = env->GetMethodID(env->GetObjectClass(activity), "reportProblem", "()V");
+    if (report != nullptr) {
+      env->CallVoidMethod(activity, report);
+      shown = true;
+    }
+  }
+  if (ClearJavaException(env)) shown = false;
+  env->PopLocalFrame(nullptr);
+  return shown;
+}
+
 void RemoveLaunchMarker() {
   const char* data_dir = std::getenv("REX_EXECUTABLE_FOLDER");  // NativeEnvironment.java
   if (data_dir == nullptr) return;

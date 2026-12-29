@@ -63,6 +63,9 @@ REXCVAR_DEFINE_BOOL(gow2_touch_aim_toggle, false, "input",
                     "The touch aim button (LT) toggles instead of being held");
 REXCVAR_DEFINE_DOUBLE(gow2_touch_scale, 1.0, "input", "Size of the on-screen touch controls")
     .range(0.5, 2.0);
+REXCVAR_DEFINE_STRING(gow2_touch_layout, "", "input",
+                      "Touch controls that were moved, resized or hidden with Edit layout in Device "
+                      "Options; empty = the default layout");
 REXCVAR_DEFINE_DOUBLE(gow2_touch_hide_seconds, 10.0, "input",
                       "Seconds the touch controls stay hidden after a keyboard or mouse is used "
                       "(a controller hides them until the next touch); the next touch shows them "
@@ -208,6 +211,12 @@ class TouchControls {
     std::lock_guard<std::mutex> lock(mutex_);
     viewport_ = {width, height};
     model_.SetViewport(width, height);
+  }
+
+  void SetLayout(const touch::Layout& layout) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    model_.ReleaseAll();
+    model_.SetLayout(layout);
   }
 
   TouchViewport Viewport() const {
@@ -663,6 +672,11 @@ constexpr float kGearHubRadius = 0.30f;
 constexpr float kGearToothInner = 0.38f;
 constexpr float kGearToothOuter = 0.62f;
 constexpr float kGearToothWidth = 0.16f;
+constexpr float kSightRing = 0.32f;
+constexpr float kSightTickInner = 0.20f;
+constexpr float kSightTickOuter = 0.52f;
+constexpr float kSightDot = 0.06f;
+constexpr float kSightWidth = 0.05f;
 constexpr float kTwoPi = 6.28318530718f;
 
 ImU32 White(float alpha) {
@@ -699,12 +713,27 @@ void DrawGear(ImDrawList* list, ImVec2 centre, float radius, float alpha) {
   }
 }
 
+// A gunsight: a ring with four ticks across it and a dot in the middle.
+void DrawSight(ImDrawList* list, ImVec2 centre, float radius, float alpha) {
+  const ImU32 colour = White(alpha * kLabelAlpha);
+  const float width = std::max(kMinOutline, radius * kSightWidth);
+  list->AddCircle(centre, radius * kSightRing, colour, 0, width);
+  list->AddCircleFilled(centre, std::max(kMinOutline, radius * kSightDot), colour);
+  for (const ImVec2 dir : {ImVec2(1, 0), ImVec2(-1, 0), ImVec2(0, 1), ImVec2(0, -1)}) {
+    list->AddLine(ImVec2(centre.x + dir.x * radius * kSightTickInner, centre.y + dir.y * radius * kSightTickInner),
+                  ImVec2(centre.x + dir.x * radius * kSightTickOuter, centre.y + dir.y * radius * kSightTickOuter),
+                  colour, width);
+  }
+}
+
 void DrawButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha) {
   const ImVec2 centre(view.x * k, view.y * k);
   const float radius = view.radius * k;
   DrawRing(list, centre, radius, view.pressed ? kPressedFillAlpha : kIdleFillAlpha, alpha);
   if (view.id == touch::ControlId::kSettings) {
     DrawGear(list, centre, radius, alpha);
+  } else if (view.id == touch::ControlId::kAimFire) {
+    DrawSight(list, centre, radius, alpha);
   } else {
     DrawLabel(list, centre, radius, view.label, alpha);
   }
@@ -754,7 +783,17 @@ class TouchOverlay final : public rex::ui::ImGuiDialog {
   std::shared_ptr<TouchControls> touch_;
 };
 
+std::weak_ptr<TouchControls> g_touch_controls;
+
 }  // namespace
+
+void ApplyTouchLayout(const std::string& text) {
+  if (auto touch = g_touch_controls.lock()) touch->SetLayout(touch::ParseLayout(text));
+}
+
+void DrawTouchButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha) {
+  DrawButton(list, view, k, alpha);
+}
 
 uint16_t TakeStickPress() {
 #if defined(__ANDROID__)
@@ -777,7 +816,11 @@ std::shared_ptr<TouchControls> CreateTouchControls(bool has_touchscreen) {
   const bool on = mode == "on" || (mode == "auto" && has_touchscreen);
   REXLOG_INFO("TOUCH controls {} (gow2_touch={}, touchscreen {})", on ? "on" : "off", mode,
               has_touchscreen ? "present" : "absent");
-  return on ? std::make_shared<TouchControls>() : nullptr;
+  if (!on) return nullptr;
+  auto touch = std::make_shared<TouchControls>();
+  g_touch_controls = touch;
+  ApplyTouchLayout(REXCVAR_GET(gow2_touch_layout));
+  return touch;
 }
 
 void AddTouchDriver(rex::RuntimeConfig& config, std::shared_ptr<TouchControls> touch) {

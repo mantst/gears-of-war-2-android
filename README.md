@@ -10,13 +10,13 @@ A fork of [santiquiroz/gears-of-war-2-pc-port](https://github.com/santiquiroz/ge
 
 Setup, all changes, measurements and known problems: **[docs/SNAPDRAGON_870.md](docs/SNAPDRAGON_870.md)**. Install steps: [Android](#android-experimental).
 
-On a PC, use the [original project](https://github.com/santiquiroz/gears-of-war-2-pc-port). Please report problems with this phone version here, not there.
+On a PC, use the [original project](https://github.com/santiquiroz/gears-of-war-2-pc-port). Please report problems with this phone version here, not there: **Report a problem** in the app fills in most of the report.
 
 The fork's changes were written with Claude Code and tested on the phone by its owner.
 
 ---
 
-*The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.1 is based; settings that differ on Android are listed in the page above.*
+*The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.2 is based; settings that differ on Android are listed in the page above.*
 
 # Gears of War 2 — native PC port (unofficial)
 

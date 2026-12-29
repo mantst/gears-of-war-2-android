@@ -1267,6 +1267,17 @@ void AddTouch(std::vector<Setting>& out) {
           C("off", "Off", "No"),
       }});
   out.push_back(Setting{
+      .id = "touch_layout_edit",
+      .tab = Tab::kTouch,
+      .kind = Kind::kAction,
+      .apply = Apply::kNow,
+      .platforms = kAndroid,
+      .need = Need::kTouch,
+      .label_en = "Edit button layout",
+      .label_es = "Editar la posición de los botones",
+      .help_en = "Move, resize or hide each on-screen button.",
+      .help_es = "Mueve, cambia de tamaño u oculta cada botón en pantalla."});
+  out.push_back(Setting{
       .id = "gow2_touch_opacity",
       .tab = Tab::kTouch,
       .kind = Kind::kNumber,
@@ -2095,6 +2106,16 @@ void AddSystem(std::vector<Setting>& out) {
       .label_es = "Reiniciar el juego",
       .help_en = "Saves nothing by itself: save first. Restarts with the same options.",
       .help_es = "No guarda nada por sí solo: guarda antes. Reinicia con las mismas opciones."});
+  out.push_back(Setting{
+      .id = "report_problem",
+      .tab = Tab::kSystem,
+      .kind = Kind::kAction,
+      .apply = Apply::kNow,
+      .platforms = kAndroid,
+      .label_en = "Report a problem",
+      .label_es = "Informar de un problema",
+      .help_en = "Share the last log with your phone's details, or open the report page.",
+      .help_es = "Comparte el último registro con los datos del teléfono o abre la página de informes."});
   out.push_back(Setting{
       .id = "quit_game",
       .tab = Tab::kSystem,

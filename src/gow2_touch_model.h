@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace rex::glue::touch {
@@ -62,8 +64,9 @@ enum class ControlId : uint8_t {
   kBack,
   kRightThumb,
   kSettings,
+  kAimFire,  // LT and RT together: aims and shoots with one finger
 };
-constexpr size_t kControlCount = 16;
+constexpr size_t kControlCount = 17;
 
 // Who reads the pad: every guest thread that calls XamInputGetState, and the key-event reader, has
 // to see every press itself (the game thread reads every slow frame, another thread every 16 ms).
@@ -75,9 +78,31 @@ struct ControlSpec {
   float y;       // centre, fraction of the viewport height
   float radius;  // fraction of the viewport height at scale 1
   const char* label;
+  float scale = 1.0f;  // its own size in the default layout
 };
 
 const std::array<ControlSpec, kControlCount>& DefaultLayout();
+
+// Where the player put a control: centre as fractions of the viewport, its own size on top of the
+// size of all controls, and whether it is shown at all.
+struct Placement {
+  float x = 0;
+  float y = 0;
+  float scale = 1.0f;
+  bool visible = true;
+};
+// In the order of ControlId.
+using Layout = std::array<Placement, kControlCount>;
+
+constexpr float kMinControlScale = 0.5f;
+constexpr float kMaxControlScale = 2.5f;
+
+Layout DefaultPlacements();
+// The text kept in gow2_touch_layout: only the controls that differ from the default, as
+// "name=x,y,size,shown;" with x and y in 1/10000 of the viewport and size in percent.
+std::string FormatLayout(const Layout& layout);
+// Skips what it cannot read; the settings gear is always shown.
+Layout ParseLayout(std::string_view text);
 
 // Turns a look speed (viewport heights per second, y up) into right-stick deflection.
 void ShapeLook(float raw_x, float raw_y, float* out_x, float* out_y);
@@ -106,10 +131,48 @@ struct StickView {
   float radius = 0;
 };
 
+// Moves, sizes and hides controls for the layout screen. The four D-pad buttons act as one.
+class LayoutEditor {
+ public:
+  LayoutEditor(const Layout& layout, float width, float height, float all_scale);
+
+  void PointerDown(float x, float y);
+  void PointerMove(float x, float y);
+  void PointerUp();
+  // Steps the size of the selected control.
+  void Resize(float step);
+  void ToggleVisible();
+  void ResetAll();
+
+  const Layout& layout() const { return layout_; }
+  bool has_selection() const { return selected_ >= 0; }
+  ControlId selected() const { return static_cast<ControlId>(selected_); }
+  bool IsSelected(ControlId id) const;
+  bool CanHide() const { return has_selection() && selected() != ControlId::kSettings; }
+  bool dragging() const { return dragging_; }
+  std::vector<ControlView> Controls() const;
+
+ private:
+  bool InGroup(size_t index) const;
+  float Radius(size_t index) const;
+  void MoveBy(float dx, float dy);
+  void KeepInside();
+
+  Layout layout_;
+  float width_;
+  float height_;
+  float all_scale_;
+  int selected_ = -1;
+  bool dragging_ = false;
+  float last_x_ = 0;
+  float last_y_ = 0;
+};
+
 class TouchModel {
  public:
   void SetViewport(float width, float height);
   void SetSettings(const Settings& settings);
+  void SetLayout(const Layout& layout) { layout_ = layout; }
 
   void PointerDown(uint32_t pointer, float x, float y, int64_t now_ms);
   void IgnorePointer(uint32_t pointer, int64_t now_ms);
@@ -193,6 +256,7 @@ class TouchModel {
   float width_ = 0;
   float height_ = 0;
   Settings settings_;
+  Layout layout_ = DefaultPlacements();
 
   std::vector<TrackedPointer> pointers_;
   std::array<int64_t, kControlCount> press_ms_{};

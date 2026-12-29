@@ -87,6 +87,24 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
 - FXAA on the 3D scene only, so text stays sharp.
 - Battery temperature next to the frame rate (both off by default), skip intro videos, a restart question for settings that need
   one, turning the screen with the phone, and a new icon.
+- Touch: every button can be moved, resized or hidden (**Device Options** > **Touch** > **Edit button layout**),
+  a target button aims and shoots with one finger, and the buttons have a new default layout (0.4.23.2).
+- A notice, shown once, on phones that this fork was not tested on (0.4.23.2).
+- The launch options page shows the GPU driver version of the last game start (0.4.23.2).
+
+## Reporting a problem
+
+**Report a problem** is in **Device Options** > **System** and, for when the game does not start, on the
+**Launch options** page (long-press the app icon; it also opens by itself after a crash). Since 0.4.23.2.
+
+- **Open the report page** opens a new GitHub issue with the phone's details, the main settings, why the app
+  last closed (Android 11 and later), and the errors and last lines of the log filled in. Write what happened
+  and submit it. It needs a GitHub account, and the issue is public. Log lines about the network, the player's
+  name and changed settings are left out.
+- **Share last log** hands the whole log file to an app you choose. If you played online it can contain network
+  addresses.
+
+Nothing is sent until you send it yourself.
 
 ## Measurements
 
@@ -111,6 +129,11 @@ builds.
 - A steady 60 fps is out of reach in heavy scenes. The busiest view we found went from about 28 to 33 fps with
   0.4.23.1. There the processor is the limit, not the GPU, so a lower resolution helps little.
 - The phone gets warm without a limit. 30 or 45 fps is a better choice than 60.
+
+## Not enough memory
+
+A Samsung Galaxy Tab A8 (Unisoc T618, Mali-G52, 2.5 GB of usable memory) reached the main menu and then stopped
+each time: Android ran out of memory at least once. A device this small cannot run the game.
 
 ## Still open
 

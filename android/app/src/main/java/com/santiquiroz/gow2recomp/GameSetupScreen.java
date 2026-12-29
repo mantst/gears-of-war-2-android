@@ -140,6 +140,7 @@ final class GameSetupScreen {
         column.addView(buttonRow(), spaced());
         column.addView(progressBar, spaced());
         column.addView(statusText, spaced());
+        column.addView(text(activity.getString(R.string.setup_gamepad_tip), BODY_SP), spaced());
         column.addView(text(activity.getString(R.string.setup_explanation), BODY_SP), spaced());
         column.addView(pathText(gameDir), spaced());
         return column;

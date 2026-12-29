@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using namespace rex::glue::touch;
 
@@ -34,12 +35,12 @@ constexpr ConsumerId kKeystroke = 1;
 constexpr ConsumerId kState = 2;
 constexpr ConsumerId kFastThread = 4;
 
-constexpr float kRtX = 0.90f * kW;
-constexpr float kRtY = 0.60f * kH;
-constexpr float kLtX = 0.78f * kW;
-constexpr float kLtY = 0.74f * kH;
-constexpr float kAX = 0.93f * kW;
-constexpr float kAY = 0.84f * kH;
+constexpr float kRtX = 0.7508f * kW;
+constexpr float kRtY = 0.8749f * kH;
+constexpr float kLtX = 0.0518f * kW;
+constexpr float kLtY = 0.6200f * kH;
+constexpr float kAX = 0.8405f * kW;
+constexpr float kAY = 0.8762f * kH;
 constexpr float kLookX = 0.60f * kW;
 constexpr float kLookY = 0.30f * kH;
 
@@ -183,7 +184,7 @@ void TestDropPending() {
 void TestRightThumbTap() {
   TouchModel model = MakeModel();
   Poll(model, 0);
-  Tap(model, 0.70f * kW, 0.60f * kH, 100, 110);
+  Tap(model, 0.9277f * kW, 0.2333f * kH, 100, 110);
   CHECK("r3_tap", (Poll(model, 500).buttons & button::kRightThumb) != 0, "R3 pressed");
 }
 
@@ -434,7 +435,7 @@ void TestMultiTouchCombines() {
 void TestPointerKeepsItsButton() {
   TouchModel model = MakeModel();
   model.PointerDown(1, kAX, kAY, 0);
-  model.PointerMove(1, 0.83f * kW, 0.88f * kH, 10);
+  model.PointerMove(1, 0.9333f * kW, 0.7911f * kH, 10);
   CHECK("pointer_keeps_its_button", Poll(model, 10).buttons == button::kA, "buttons == kA only");
 }
 
@@ -459,6 +460,76 @@ void TestAimHoldDefault() {
   CHECK("aim_hold_default", Poll(model, 201).left_trigger == 0, "left_trigger == 0 at t=201");
 }
 
+void TestAimFire() {
+  constexpr float kX = 0.9031f * kW;
+  constexpr float kY = 0.6011f * kH;
+  TouchModel model = MakeModel();
+  Poll(model, 990);
+  model.PointerDown(1, kX, kY, 1000);
+  bool steady = true;
+  for (int64_t t = 1000; t < 2000; t += 16) {
+    const PadState held = Poll(model, t);
+    steady = steady && held.left_trigger == 255 && held.right_trigger == 255 && held.buttons == 0;
+  }
+  CHECK("aim_fire_both_from_first_poll", steady, "both triggers while held");
+  model.PointerUp(1, 2000);
+  CHECK("aim_fire_stops", Poll(model, 2010) == PadState{}, "still on");
+  Tap(model, kX, kY, 3000, 3005);
+  CHECK("aim_fire_tap", Poll(model, 3010).right_trigger == 255, "tap lost");
+  Poll(model, 3110);
+  CHECK("aim_fire_tap_ends", Poll(model, 3126) == PadState{}, "still on");
+  Tap(model, kX, kY, 3200, 3205);
+  CHECK("aim_fire_second_tap", Poll(model, 3210).right_trigger == 255, "second tap lost");
+}
+
+void TestTriggersStaySeparate() {
+  TouchModel model = MakeModel();
+  Settings settings;
+  settings.aim_toggle = true;
+  model.SetSettings(settings);
+  Poll(model, 0);
+  model.PointerDown(1, 0.9031f * kW, 0.6011f * kH, 10);
+  Poll(model, 10);
+  Poll(model, 200);
+  model.PointerUp(1, 210);
+  CHECK("aim_fire_no_toggle", Poll(model, 220) == PadState{}, "the toggle must not stay on");
+  Tap(model, kLtX, kLtY, 1000, 1010);
+  PadState s = Poll(model, 1100);
+  CHECK("lt_only_aims", s.left_trigger == 255 && s.right_trigger == 0, "LT alone");
+  model.PointerDown(1, kRtX, kRtY, 1200);
+  s = Poll(model, 1200);
+  CHECK("lt_then_rt", s.left_trigger == 255 && s.right_trigger == 255, "aim held, RT shoots");
+}
+
+// The whole default layout, on screens from 16:10 tablets to 20:9 phones.
+void TestDefaultButtonsDoNotOverlap() {
+  for (const float aspect : {1.6f, 16.0f / 9.0f, 2.0f, 2412.0f / 1080.0f}) {
+    const auto& layout = DefaultLayout();
+    for (size_t i = 0; i < layout.size(); ++i) {
+      const auto& one = layout[i];
+      const float r = one.radius * one.scale;
+      const std::string where = std::string(one.label) + " at aspect " + std::to_string(aspect);
+      CHECK("default_on_screen",
+            one.x * aspect >= r && (1.0f - one.x) * aspect >= r && one.y >= r && 1.0f - one.y >= r, where);
+      for (size_t j = i + 1; j < layout.size(); ++j) {
+        const auto& two = layout[j];
+        const float distance = std::hypot((one.x - two.x) * aspect, one.y - two.y);
+        CHECK("default_no_overlap", distance >= r + two.radius * two.scale, where + " and " + two.label);
+      }
+    }
+  }
+}
+
+// What the player who arranged this layout had saved is now exactly the default.
+void TestDefaultIsTheSavedLayout() {
+  const std::string saved =
+      "rt=7508,8749,80,1;lt=518,6200,100,1;a=8405,8762,100,1;b=9333,7911,100,1;x=8281,4717,100,1;"
+      "y=9462,4284,100,1;rb=8660,3294,100,1;lb=513,3144,100,1;dpad_up=1537,3550,100,1;"
+      "dpad_down=1537,5550,100,1;dpad_left=1037,4550,100,1;dpad_right=2037,4550,100,1;"
+      "start=8621,656,100,1;back=7821,656,100,1;r3=9277,2333,100,1;aim_fire=9031,6011,100,1;";
+  CHECK("default_is_saved_layout", FormatLayout(ParseLayout(saved)).empty(), FormatLayout(ParseLayout(saved)));
+}
+
 void TestReleaseAll() {
   TouchModel model = MakeModel();
   Settings settings;
@@ -475,16 +546,16 @@ void TestReleaseAll() {
 
 void TestDpadUp() {
   TouchModel model = MakeModel();
-  model.PointerDown(1, 0.15f * kW, 0.28f * kH, 0);
+  model.PointerDown(1, 0.1537f * kW, 0.3550f * kH, 0);
   CHECK("dpad_up", (Poll(model, 0).buttons & button::kDpadUp) != 0, "buttons & kDpadUp");
 }
 
 void TestStartBack() {
   TouchModel model = MakeModel();
-  model.PointerDown(1, 0.53f * kW, 0.06f * kH, 0);
+  model.PointerDown(1, 0.8621f * kW, 0.0656f * kH, 0);
   CHECK("start_button", (Poll(model, 0).buttons & button::kStart) != 0, "buttons & kStart");
   model.PointerUp(1, 0);
-  model.PointerDown(2, 0.45f * kW, 0.06f * kH, 1000);
+  model.PointerDown(2, 0.7821f * kW, 0.0656f * kH, 1000);
   CHECK("back_button", (Poll(model, 1000).buttons & button::kBack) != 0, "buttons & kBack");
 }
 
@@ -494,10 +565,10 @@ void TestScale() {
   settings.scale = 1.5f;
   model.SetSettings(settings);
   const auto controls = model.Controls(0);
-  const float expected_r = 0.085f * kH * 1.5f;
+  const float expected_r = 0.085f * 0.8f * kH * 1.5f;
   CHECK("scale_count", controls.size() == kControlCount, "one view per control");
   CHECK("scale_radius", std::abs(controls[0].radius - expected_r) < 0.01f, "radius matches");
-  model.PointerDown(1, kRtX + 1.1f * expected_r, kRtY, 0);
+  model.PointerDown(1, kRtX - 1.1f * expected_r, kRtY, 0);
   CHECK("scale_hit_slop", Poll(model, 0).right_trigger == 255, "RT pressed inside slop");
 }
 
@@ -542,6 +613,124 @@ void TestStickView() {
         "knob_y in base +- R");
 }
 
+size_t Index(ControlId id) { return static_cast<size_t>(id); }
+
+bool Near(float a, float b, float tolerance = 0.001f) { return std::abs(a - b) <= tolerance; }
+
+ControlView ViewOf(const std::vector<ControlView>& views, ControlId id) {
+  for (const auto& view : views)
+    if (view.id == id) return view;
+  return {};
+}
+
+void TestLayoutText() {
+  CHECK("layout_default_is_empty", FormatLayout(DefaultPlacements()).empty(), "text not empty");
+  CHECK("layout_empty_is_default", FormatLayout(ParseLayout("")).empty(), "not the default");
+  Layout layout = DefaultPlacements();
+  layout[Index(ControlId::kFire)] = {0.25f, 0.5f, 1.3f, true};
+  layout[Index(ControlId::kY)].visible = false;
+  const std::string text = FormatLayout(layout);
+  CHECK("layout_text", text == "rt=2500,5000,130,1;y=9462,4284,100,0;", text);
+  CHECK("layout_round_trip", FormatLayout(ParseLayout(text)) == text, FormatLayout(ParseLayout(text)));
+  CHECK("layout_no_last_semicolon", FormatLayout(ParseLayout("rt=2500,5000,130,1")) == "rt=2500,5000,130,1;", "");
+}
+
+void TestLayoutBadText() {
+  for (const char* text : {"rubbish", ";;;", "=", "rt", "rt=", "rt=1", "rt=1,2,3", "rt=1,2,3,4,5", "rt=a,b,c,d",
+                           "nope=1,2,3,1;", "rt=2500,5000,130,1x", "rt=99999999999,1,1,1"}) {
+    CHECK("layout_bad_text", FormatLayout(ParseLayout(text)).empty(), text);
+  }
+  const Layout wild = ParseLayout("rt=-500,20000,900,1;a=100,100,1,1;gear=5000,5000,100,0;bad;b=1000,1000,100,1");
+  const auto& rt = wild[Index(ControlId::kFire)];
+  CHECK("layout_clamped", rt.x == 0.f && rt.y == 1.f && rt.scale == kMaxControlScale, "rt");
+  CHECK("layout_small_clamped", wild[Index(ControlId::kA)].scale == kMinControlScale, "a");
+  CHECK("layout_gear_never_hidden", wild[Index(ControlId::kSettings)].visible, "gear");
+  CHECK("layout_good_after_bad", Near(wild[Index(ControlId::kB)].x, 0.1f), "b");
+}
+
+void TestLayoutInGame() {
+  TouchModel model = MakeModel();
+  Layout layout = DefaultPlacements();
+  layout[Index(ControlId::kFire)] = {0.5f, 0.5f, 1.0f, true};
+  layout[Index(ControlId::kY)].visible = false;
+  model.SetLayout(layout);
+  model.PointerDown(1, 0.5f * kW, 0.5f * kH, 0);
+  CHECK("moved_button_fires", model.Sample(kState, 10).right_trigger == 255, "no trigger");
+  model.PointerUp(1, 20);
+  model.ReleaseAll();
+  model.PointerDown(1, kRtX, kRtY, 1000);
+  CHECK("old_place_is_free", model.Sample(kState, 1010).right_trigger == 0, "still fires");
+  model.ReleaseAll();
+  model.PointerDown(1, 0.9462f * kW, 0.4284f * kH, 2000);
+  CHECK("hidden_button_dead", (model.Sample(kState, 2010).buttons & button::kY) == 0, "Y pressed");
+  CHECK("hidden_not_drawn", model.Controls(2010).size() == kControlCount - 1, "count");
+  layout[Index(ControlId::kFire)].scale = 2.0f;
+  model.SetLayout(layout);
+  CHECK("own_size", Near(ViewOf(model.Controls(3000), ControlId::kFire).radius, 2.0f * 0.085f * kH, 0.1f), "radius");
+}
+
+void TestEditorDrag() {
+  LayoutEditor editor(DefaultPlacements(), kW, kH, 1.0f);
+  editor.PointerDown(0.45f * kW, 0.5f * kH);
+  CHECK("editor_miss", !editor.has_selection() && !editor.dragging(), "selected");
+  editor.PointerDown(kRtX + 10.f, kRtY);
+  editor.PointerMove(kRtX + 10.f - 300.f, kRtY - 100.f);
+  editor.PointerUp();
+  const auto view = ViewOf(editor.Controls(), ControlId::kFire);
+  CHECK("editor_moves", Near(view.x, kRtX - 300.f, 0.5f) && Near(view.y, kRtY - 100.f, 0.5f), "position");
+  editor.PointerMove(0.f, 0.f);
+  CHECK("editor_up_ends_drag", Near(ViewOf(editor.Controls(), ControlId::kFire).x, view.x, 0.5f), "moved");
+  editor.PointerDown(view.x, view.y);
+  editor.PointerMove(kW + 500.f, -500.f);
+  editor.PointerUp();
+  const auto edge = ViewOf(editor.Controls(), ControlId::kFire);
+  CHECK("editor_keeps_inside", Near(edge.x, kW - edge.radius, 0.5f) && Near(edge.y, edge.radius, 0.5f), "outside");
+  editor.ResetAll();
+  CHECK("editor_reset", FormatLayout(editor.layout()).empty(), "not the default");
+}
+
+void TestEditorDpadGroup() {
+  LayoutEditor editor(DefaultPlacements(), kW, kH, 1.0f);
+  const auto gap = [&] {
+    const auto views = editor.Controls();
+    return ViewOf(views, ControlId::kDpadRight).x - ViewOf(views, ControlId::kDpadLeft).x;
+  };
+  const float before = gap();
+  editor.PointerDown(0.1537f * kW, 0.3550f * kH);
+  editor.PointerMove(-2000.f, 0.3550f * kH);
+  editor.PointerUp();
+  CHECK("dpad_keeps_shape", Near(gap(), before, 0.5f), std::to_string(gap()));
+  const auto left = ViewOf(editor.Controls(), ControlId::kDpadLeft);
+  CHECK("dpad_inside", Near(left.x, left.radius, 0.5f), std::to_string(left.x));
+  for (int i = 0; i < 5; ++i) editor.Resize(0.1f);
+  CHECK("dpad_grows_together", Near(gap(), before * 1.5f, 1.0f), std::to_string(gap()));
+  editor.ToggleVisible();
+  bool hidden = true;
+  for (auto id : {ControlId::kDpadUp, ControlId::kDpadDown, ControlId::kDpadLeft, ControlId::kDpadRight})
+    hidden = hidden && !editor.layout()[Index(id)].visible;
+  CHECK("dpad_hides_together", hidden && editor.layout()[Index(ControlId::kLeftShoulder)].visible, "visibility");
+  editor.PointerDown(left.x, left.y);
+  CHECK("hidden_can_be_selected", editor.has_selection(), "not selectable");
+}
+
+void TestEditorLimits() {
+  LayoutEditor editor(DefaultPlacements(), kW, kH, 1.0f);
+  editor.Resize(0.1f);
+  editor.ToggleVisible();
+  CHECK("editor_nothing_selected", FormatLayout(editor.layout()).empty(), "changed");
+  editor.PointerDown(0.965f * kW, 0.07f * kH);
+  editor.PointerUp();
+  CHECK("gear_cannot_hide", editor.selected() == ControlId::kSettings && !editor.CanHide(), "gear");
+  editor.ToggleVisible();
+  CHECK("gear_stays", editor.layout()[Index(ControlId::kSettings)].visible, "hidden");
+  for (int i = 0; i < 40; ++i) editor.Resize(0.1f);
+  const auto big = ViewOf(editor.Controls(), ControlId::kSettings);
+  CHECK("size_max", editor.layout()[Index(ControlId::kSettings)].scale == kMaxControlScale, "max");
+  CHECK("size_inside", big.x + big.radius <= kW + 0.5f && big.y - big.radius >= -0.5f, "outside");
+  for (int i = 0; i < 40; ++i) editor.Resize(-0.1f);
+  CHECK("size_min", editor.layout()[Index(ControlId::kSettings)].scale == kMinControlScale, "min");
+}
+
 }  // namespace
 
 int main() {
@@ -571,6 +760,7 @@ int main() {
   TestGameSeesFlickTheFastReaderRead();
   TestButtonDragTurns("fire_drag_turns", kRtX, kRtY, true);
   TestButtonDragTurns("aim_drag_turns", kLtX, kLtY, false);
+  TestButtonDragTurns("aim_fire_drag_turns", 0.9031f * kW, 0.6011f * kH, true);
   TestStickFullRight();
   TestStickHalfUp();
   TestStickClamped();
@@ -579,6 +769,10 @@ int main() {
   TestPointerKeepsItsButton();
   TestAimToggle();
   TestAimHoldDefault();
+  TestAimFire();
+  TestTriggersStaySeparate();
+  TestDefaultButtonsDoNotOverlap();
+  TestDefaultIsTheSavedLayout();
   TestReleaseAll();
   TestDpadUp();
   TestStartBack();
@@ -587,6 +781,12 @@ int main() {
   TestFreshModelIsNeutral();
   TestSecondStickFingerInert();
   TestStickView();
+  TestLayoutText();
+  TestLayoutBadText();
+  TestLayoutInGame();
+  TestEditorDrag();
+  TestEditorDpadGroup();
+  TestEditorLimits();
 
   std::cout << "touch_model_test: " << g_checks << " checks, " << g_failures << " failed\n";
   return (g_failures == 0) ? 0 : 1;

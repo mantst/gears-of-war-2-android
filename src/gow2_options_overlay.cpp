@@ -8,6 +8,7 @@
 #include "gow2_options_actions.h"
 #include "gow2_options_input.h"
 #include "gow2_touch_controls.h"
+#include "gow2_touch_model.h"
 #include "gow2_cine_hint.h"
 #include "gow2_coop_requests.h"
 #include "gow2_cine_hint_plan.h"
@@ -385,6 +386,9 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   void CloseMenu() {
     if (!open_) return;
     open_ = false;
+#if defined(__ANDROID__)
+    layout_editor_.reset();
+#endif
     pause::SetMenuOpen(false);
     retire_popups_ = true;
     popup_id_.clear();
@@ -482,6 +486,12 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 
   void Dispatch(Command command) {
     if (!open_ || !popup_id_.empty()) return;
+#if defined(__ANDROID__)
+    if (layout_editor_) {
+      if (command == Command::kBack) layout_editor_.reset();
+      return;
+    }
+#endif
     scroll_selection_ = true;
     if (LauncherPlays(command)) { Play(); return; }
 #if defined(__ANDROID__)
@@ -680,6 +690,10 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 
   void RunAction(const std::string& id) {
     REXLOG_INFO("PCOPTIONS action {}", id);
+#if defined(__ANDROID__)
+    if (id == "touch_layout_edit") { BeginLayoutEdit(); return; }
+    if (id == "report_problem") { rex::glue::ShowProblemReport(); return; }
+#endif
     pause::RunBriefly();
 #if !defined(__ANDROID__)
     if (id == "update_download") { OpenDownloadPage(); return; }
@@ -878,6 +892,11 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground;
     ImGui::Begin("##pc-options", nullptr, flags);
+    if (layout_editor_) {
+      DrawLayoutEditor(io);
+      ImGui::End();
+      return;
+    }
     auto* draw = ImGui::GetWindowDrawList();
     draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(8, 8, 8, 236));
     // Room for a camera hole on either short side.
@@ -903,6 +922,127 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     DrawEditor();
     ImGui::End();
   }
+
+  void BeginLayoutEdit() {
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    layout_editor_.emplace(touch::ParseLayout(rex::cvar::Query<std::string>("gow2_touch_layout")), size.x,
+                           size.y, static_cast<float>(rex::cvar::Query<double>("gow2_touch_scale")));
+    layout_panel_ = {-1.f, -1.f};
+    layout_panel_moving_ = false;
+  }
+
+  void SaveLayout() {
+    const std::string text = touch::FormatLayout(layout_editor_->layout());
+    rex::cvar::SetFlagByName("gow2_touch_layout", text);
+    ApplyTouchLayout(text);
+    std::string error;
+    const bool ok = SaveRows(values_.paths().config_path, {"gow2_touch_layout"}, &error);
+    toast_ = std::string(T(ok ? TextId::kSaved : TextId::kSaveFailed)) + (ok ? "" : ": " + error);
+    toast_until_ = NowMs() + 3000;
+    layout_editor_.reset();
+  }
+
+  std::string LayoutHeading() const {
+    const bool spanish = context_.ctx.lang == Lang::kEs;
+    if (!layout_editor_->has_selection())
+      return spanish ? "Toca un botón y arrástralo" : "Touch a button and drag it";
+    const auto id = layout_editor_->selected();
+    std::string name;
+    for (const auto& spec : touch::DefaultLayout()) if (spec.id == id) name = spec.label;
+    if (id >= touch::ControlId::kDpadUp && id <= touch::ControlId::kDpadRight)
+      name = spanish ? "Cruceta" : "D-pad";
+    if (id == touch::ControlId::kSettings) name = spanish ? "Ajustes" : "Settings gear";
+    if (id == touch::ControlId::kAimFire) name = spanish ? "Apuntar y disparar" : "Aim and shoot";
+    const auto& placement = layout_editor_->layout()[static_cast<size_t>(id)];
+    name += "   " + std::to_string(std::lround(placement.scale * 100.f)) + "%";
+    if (!placement.visible) name += spanish ? "   oculto" : "   hidden";
+    return name;
+  }
+
+  // The game's picture stays visible behind the buttons, so they are placed where they will be used.
+  void DrawLayoutEditor(const ImGuiIO& io) {
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(8, 8, 8, 150));
+    for (const auto& view : layout_editor_->Controls()) {
+      const bool shown = layout_editor_->layout()[static_cast<size_t>(view.id)].visible;
+      DrawTouchButton(draw, view, 1.f, shown ? 1.f : .25f);
+      if (view.pressed) draw->AddCircle({view.x, view.y}, view.radius + 3.f, kRed, 0, 2.5f);
+    }
+    const bool spanish = context_.ctx.lang == Lang::kEs;
+    constexpr float kPad = 10.f, kGap = 8.f, kBar = 34.f, kButton = 44.f;
+    const ImVec2 size{std::min(360.f, io.DisplaySize.x * .5f), kPad + kBar + 2.f * (kButton + kGap) + kPad};
+    if (layout_panel_.x < 0.f)
+      layout_panel_ = {(io.DisplaySize.x - size.x) * .5f, (io.DisplaySize.y - size.y) * .5f};
+    HandleLayoutTouch(io, size, kPad + kBar);
+    const ImVec2 pos = layout_panel_;
+    // Out of the way while a button is dragged across the screen.
+    const bool faded = layout_editor_->dragging();
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, faded ? .25f : 1.f);
+    draw->AddRectFilled(pos, {pos.x + size.x, pos.y + size.y}, IM_COL32(20, 20, 20, faded ? 60 : 240), 6.f);
+    draw->AddRectFilled(pos, {pos.x + size.x, pos.y + 4.f}, faded ? IM_COL32(179, 25, 27, 60) : kRed, 6.f);
+    DrawText({pos.x + kPad, pos.y + kPad + 4.f}, LayoutHeading(), 15.f, faded ? IM_COL32(255, 255, 255, 60) : kWhite,
+             true);
+    // Three bars: the panel itself can be dragged by its top.
+    for (int i = 0; i < 3; ++i)
+      draw->AddRectFilled({pos.x + size.x - 32.f, pos.y + kPad + 5.f + 5.f * float(i)},
+                          {pos.x + size.x - 12.f, pos.y + kPad + 7.f + 5.f * float(i)}, IM_COL32(200, 200, 200, 120));
+    const float width = (size.x - 2.f * kPad - 2.f * kGap) / 3.f;
+    const auto button = [&](int column, int row, const char* label, bool primary, bool enabled) {
+      ImGui::SetCursorScreenPos({pos.x + kPad + float(column) * (width + kGap),
+                                 pos.y + kPad + kBar + float(row) * (kButton + kGap)});
+      ImGui::BeginDisabled(!enabled);
+      const bool clicked = DrawButton(label, {width, kButton}, primary);
+      ImGui::EndDisabled();
+      return clicked && enabled;
+    };
+    PushFont(15.f, true);
+    const bool selected = layout_editor_->has_selection();
+    const bool hidden =
+        selected && !layout_editor_->layout()[static_cast<size_t>(layout_editor_->selected())].visible;
+    const bool smaller = button(0, 0, spanish ? "Menor" : "Smaller", false, selected);
+    const bool bigger = button(1, 0, spanish ? "Mayor" : "Bigger", false, selected);
+    const bool toggle = button(2, 0, hidden ? (spanish ? "Mostrar" : "Show") : (spanish ? "Ocultar" : "Hide"), false,
+                               layout_editor_->CanHide());
+    const bool reset = button(0, 1, spanish ? "Restablecer" : "Reset all", false, true);
+    const bool cancel = button(1, 1, spanish ? "Cancelar" : "Cancel", false, true);
+    const bool save = button(2, 1, spanish ? "Guardar" : "Save", true, true);
+    ImGui::PopFont();
+    ImGui::PopStyleVar();
+    if (smaller) layout_editor_->Resize(-.1f);
+    if (bigger) layout_editor_->Resize(.1f);
+    if (toggle) layout_editor_->ToggleVisible();
+    if (reset) layout_editor_->ResetAll();
+    if (cancel) layout_editor_.reset();
+    else if (save) SaveLayout();
+  }
+
+  // The panel lies over the buttons: a touch that starts on it never moves one of them.
+  void HandleLayoutTouch(const ImGuiIO& io, ImVec2 size, float bar) {
+    const ImVec2 at = io.MousePos;
+    if (ImGui::IsMouseClicked(0)) {
+      const bool on_panel = at.x >= layout_panel_.x && at.x < layout_panel_.x + size.x &&
+                            at.y >= layout_panel_.y && at.y < layout_panel_.y + size.y;
+      layout_panel_moving_ = on_panel && at.y < layout_panel_.y + bar;
+      layout_grab_ = {at.x - layout_panel_.x, at.y - layout_panel_.y};
+      if (!on_panel) layout_editor_->PointerDown(at.x, at.y);
+    } else if (ImGui::IsMouseDown(0)) {
+      if (layout_panel_moving_) {
+        layout_panel_ = {std::clamp(at.x - layout_grab_.x, 0.f, io.DisplaySize.x - size.x),
+                         std::clamp(at.y - layout_grab_.y, 0.f, io.DisplaySize.y - size.y)};
+      } else {
+        layout_editor_->PointerMove(at.x, at.y);
+      }
+    }
+    if (ImGui::IsMouseReleased(0)) {
+      layout_editor_->PointerUp();
+      layout_panel_moving_ = false;
+    }
+  }
+
+  std::optional<touch::LayoutEditor> layout_editor_;
+  ImVec2 layout_panel_{-1.f, -1.f};
+  ImVec2 layout_grab_{0.f, 0.f};
+  bool layout_panel_moving_ = false;
 
   void DrawPhoneTabs(ImVec2 pos, ImVec2 size) {
     const auto tabs = VisibleTabs(Catalog(), values_, context_.ctx);

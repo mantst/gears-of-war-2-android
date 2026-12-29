@@ -4,11 +4,15 @@
 // On-screen touch controls: fingers drive a virtual Xbox 360 pad (gow2_touch_model.h) that the SDK
 // merges with real pads for guest user 0, drawn as a translucent ImGui overlay. Cvars: gow2_touch,
 // gow2_touch_opacity, gow2_touch_look_gain, gow2_touch_aim_toggle, gow2_touch_scale,
-// gow2_touch_hide_seconds.
+// gow2_touch_hide_seconds, gow2_touch_layout (written by the layout screen in Device Options).
 #pragma once
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
+
+struct ImDrawList;
 
 namespace rex {
 struct RuntimeConfig;
@@ -23,6 +27,10 @@ namespace rex::glue {
 
 class TouchControls;
 
+namespace touch {
+struct ControlView;
+}
+
 // Null when gow2_touch is off, or auto without a touchscreen.
 std::shared_ptr<TouchControls> CreateTouchControls(bool has_touchscreen);
 
@@ -31,6 +39,11 @@ void AddTouchDriver(rex::RuntimeConfig& config, std::shared_ptr<TouchControls> t
 
 std::unique_ptr<rex::ui::ImGuiDialog> CreateTouchOverlay(rex::ui::ImGuiDrawer* drawer,
                                                          std::shared_ptr<TouchControls> touch);
+
+// Uses a layout text (touch::FormatLayout) from now on. UI thread.
+void ApplyTouchLayout(const std::string& text);
+// One on-screen button; k turns the view's pixels into ImGui units.
+void DrawTouchButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha);
 
 // Back, Start and the two stick clicks (XInput bits) held on real controllers, taken from the
 // controller events. Always 0 outside Android.

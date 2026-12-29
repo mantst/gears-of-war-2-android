@@ -3,10 +3,7 @@
 package com.santiquiroz.gow2recomp;
 
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.Intent;
 import android.graphics.Rect;
-import android.net.Uri;
 import android.util.TypedValue;
 import android.view.View;
 import android.widget.ArrayAdapter;
@@ -95,11 +92,14 @@ final class LaunchOptionsScreen {
         // Where a gamepad starts: A plays at once.
         play.setFocusedByDefault(true);
         column.addView(play, spaced());
-        column.addView(button(R.string.launch_safe_mode, v -> start(true)), spaced());
+        // Next to Safe mode, in sight without scrolling: this page opens after a crash.
+        LinearLayout help = new LinearLayout(activity);
+        help.addView(button(R.string.launch_safe_mode, v -> start(true)), half());
+        help.addView(button(R.string.report_title, v -> ProblemReport.show(activity, dataDir)), half());
+        column.addView(help, spaced());
         column.addView(text(activity.getString(R.string.launch_safe_mode_hint), 14));
         addGpuDriverRow(column);
         column.addView(button(R.string.launch_reset, v -> reset()), spaced());
-        column.addView(button(R.string.launch_share_log, v -> shareLog()), spaced());
         column.addView(updateStatus, spaced());
         column.addView(updateButton, spaced());
         column.addView(status, spaced());
@@ -119,8 +119,19 @@ final class LaunchOptionsScreen {
 
     void refreshGpuDriver() {
         GpuDriverInstaller.Driver driver = GpuDriverInstaller.installed(activity.getFilesDir());
-        gpuDriver.setText(driver != null ? driver.label : activity.getString(R.string.launch_gpu_driver_system));
+        String name = driver != null ? driver.label : activity.getString(R.string.launch_gpu_driver_system);
+        String used = lastUsedDriver();
+        gpuDriver.setText(used.isEmpty() ? name
+                : name + "\n" + activity.getString(R.string.launch_gpu_driver_last, used));
         gpuDriverRemove.setEnabled(driver != null);
+    }
+
+    private String lastUsedDriver() {
+        try {
+            return LoggedDriver.read(LastLogProvider.newest(dataDir));
+        } catch (IOException e) {
+            return "";
+        }
     }
 
     void showStatus(String message) {
@@ -204,26 +215,6 @@ final class LaunchOptionsScreen {
         refresh();
     }
 
-    private void shareLog() {
-        try {
-            File log = LastLogProvider.newest(dataDir);
-            if (log == null) {
-                status.setText(R.string.launch_no_log);
-                return;
-            }
-            Uri uri = LastLogProvider.uriFor(activity, log);
-            Intent send = new Intent(Intent.ACTION_SEND);
-            send.setType("text/plain");
-            send.putExtra(Intent.EXTRA_STREAM, uri);
-            send.setClipData(ClipData.newRawUri(log.getName(), uri));
-            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            activity.startActivity(Intent.createChooser(send,
-                    activity.getString(R.string.launch_share_title)));
-        } catch (IOException | RuntimeException e) {
-            showError(R.string.launch_share_failed, e);
-        }
-    }
-
     private File settings() {
         return new File(dataDir, "gow2.toml");
     }
@@ -271,6 +262,10 @@ final class LaunchOptionsScreen {
         text.setText(value);
         text.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         return text;
+    }
+
+    private static LinearLayout.LayoutParams half() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1);
     }
 
     private LinearLayout.LayoutParams spaced() {

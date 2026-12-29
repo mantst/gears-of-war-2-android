@@ -4,6 +4,7 @@
 #include "gow2_touch_model.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 
 namespace rex::glue::touch {
@@ -87,21 +88,77 @@ bool IsReportedPressed(const PadState& reported, ControlId id) {
       return reported.right_trigger >= kTriggerPressed;
     case ControlId::kAim:
       return reported.left_trigger >= kTriggerPressed;
+    case ControlId::kAimFire:
+      return reported.left_trigger >= kTriggerPressed && reported.right_trigger >= kTriggerPressed;
     default:
       return (reported.buttons & ButtonMask(id)) != 0;
   }
 }
 
 bool DragsTheCamera(ControlId id) {
-  return id == ControlId::kFire || id == ControlId::kAim;
+  return id == ControlId::kFire || id == ControlId::kAim || id == ControlId::kAimFire;
 }
 
-int FindNearestButton(float x, float y, float width, float height, float scale) {
-  const auto& layout = DefaultLayout();
+// Names in gow2.toml, in the order of ControlId.
+constexpr std::array<std::string_view, kControlCount> kControlNames = {
+    "rt",      "lt",        "a",         "b",          "x",     "y",    "rb", "lb",
+    "dpad_up", "dpad_down", "dpad_left", "dpad_right", "start", "back", "r3", "gear",
+    "aim_fire"};
+
+constexpr float kPositionUnits = 10000.0f;
+constexpr float kPercent = 100.0f;
+
+struct StoredPlacement {
+  int x, y, scale, visible;
+  bool operator==(const StoredPlacement&) const = default;
+};
+
+StoredPlacement ToStored(const Placement& p) {
+  return {static_cast<int>(std::lround(p.x * kPositionUnits)),
+          static_cast<int>(std::lround(p.y * kPositionUnits)),
+          static_cast<int>(std::lround(p.scale * kPercent)), p.visible ? 1 : 0};
+}
+
+bool ParseNumbers(std::string_view text, std::array<int, 4>* out) {
+  for (size_t i = 0; i < out->size(); ++i) {
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, (*out)[i]);
+    if (result.ec != std::errc{}) return false;
+    text.remove_prefix(static_cast<size_t>(result.ptr - text.data()));
+    const bool last = i + 1 == out->size();
+    if (last) return text.empty();
+    if (text.empty() || text.front() != ',') return false;
+    text.remove_prefix(1);
+  }
+  return false;
+}
+
+void ParsePlacement(std::string_view entry, Layout* layout) {
+  const size_t equals = entry.find('=');
+  if (equals == std::string_view::npos) return;
+  const auto name = std::find(kControlNames.begin(), kControlNames.end(), entry.substr(0, equals));
+  std::array<int, 4> numbers{};
+  if (name == kControlNames.end() || !ParseNumbers(entry.substr(equals + 1), &numbers)) return;
+  const size_t index = static_cast<size_t>(name - kControlNames.begin());
+  Placement& placement = (*layout)[index];
+  placement.x = std::clamp(static_cast<float>(numbers[0]) / kPositionUnits, 0.0f, 1.0f);
+  placement.y = std::clamp(static_cast<float>(numbers[1]) / kPositionUnits, 0.0f, 1.0f);
+  placement.scale =
+      std::clamp(static_cast<float>(numbers[2]) / kPercent, kMinControlScale, kMaxControlScale);
+  placement.visible = numbers[3] != 0 || ControlAt(index) == ControlId::kSettings;
+}
+
+bool IsDpad(ControlId id) {
+  return id >= ControlId::kDpadUp && id <= ControlId::kDpadRight;
+}
+
+int FindNearestButton(const Layout& layout, float x, float y, float width, float height, float scale,
+                      bool hidden_too) {
   int best_index = -1;
   float best_dist_sq = 0.0f;
   for (size_t i = 0; i < kControlCount; ++i) {
-    const float max_dist = layout[i].radius * height * scale * kHitSlop;
+    if (!layout[i].visible && !hidden_too) continue;
+    const float max_dist = DefaultLayout()[i].radius * height * scale * layout[i].scale * kHitSlop;
     const float dx = x - layout[i].x * width;
     const float dy = y - layout[i].y * height;
     const float dist_sq = dx * dx + dy * dy;
@@ -142,24 +199,169 @@ int16_t QuantizeAxis(float normalized) {
 
 const std::array<ControlSpec, kControlCount>& DefaultLayout() {
   static constexpr std::array<ControlSpec, kControlCount> kLayout = {{
-      {ControlId::kFire, 0.90f, 0.60f, 0.085f, "RT"},
-      {ControlId::kAim, 0.78f, 0.74f, 0.065f, "LT"},
-      {ControlId::kA, 0.93f, 0.84f, 0.060f, "A"},
-      {ControlId::kB, 0.83f, 0.88f, 0.055f, "B"},
-      {ControlId::kX, 0.72f, 0.88f, 0.055f, "X"},
-      {ControlId::kY, 0.93f, 0.42f, 0.055f, "Y"},
-      {ControlId::kRightShoulder, 0.80f, 0.46f, 0.055f, "RB"},
-      {ControlId::kLeftShoulder, 0.07f, 0.12f, 0.055f, "LB"},
-      {ControlId::kDpadUp, 0.15f, 0.28f, 0.045f, "^"},
-      {ControlId::kDpadDown, 0.15f, 0.48f, 0.045f, "v"},
-      {ControlId::kDpadLeft, 0.10f, 0.38f, 0.045f, "<"},
-      {ControlId::kDpadRight, 0.20f, 0.38f, 0.045f, ">"},
-      {ControlId::kStart, 0.53f, 0.06f, 0.040f, "Start"},
-      {ControlId::kBack, 0.45f, 0.06f, 0.040f, "Back"},
-      {ControlId::kRightThumb, 0.70f, 0.60f, 0.040f, "R3"},
+      {ControlId::kFire, 0.7508f, 0.8749f, 0.085f, "RT", 0.8f},
+      {ControlId::kAim, 0.0518f, 0.6200f, 0.065f, "LT"},
+      {ControlId::kA, 0.8405f, 0.8762f, 0.060f, "A"},
+      {ControlId::kB, 0.9333f, 0.7911f, 0.055f, "B"},
+      {ControlId::kX, 0.8281f, 0.4717f, 0.055f, "X"},
+      {ControlId::kY, 0.9462f, 0.4284f, 0.055f, "Y"},
+      {ControlId::kRightShoulder, 0.8660f, 0.3294f, 0.055f, "RB"},
+      {ControlId::kLeftShoulder, 0.0513f, 0.3144f, 0.055f, "LB"},
+      {ControlId::kDpadUp, 0.1537f, 0.3550f, 0.045f, "^"},
+      {ControlId::kDpadDown, 0.1537f, 0.5550f, 0.045f, "v"},
+      {ControlId::kDpadLeft, 0.1037f, 0.4550f, 0.045f, "<"},
+      {ControlId::kDpadRight, 0.2037f, 0.4550f, 0.045f, ">"},
+      {ControlId::kStart, 0.8621f, 0.0656f, 0.040f, "Start"},
+      {ControlId::kBack, 0.7821f, 0.0656f, 0.040f, "Back"},
+      {ControlId::kRightThumb, 0.9277f, 0.2333f, 0.040f, "R3"},
       {ControlId::kSettings, 0.965f, 0.07f, 0.035f, "Settings"},
+      {ControlId::kAimFire, 0.9031f, 0.6011f, 0.065f, "LT+RT"},
   }};
   return kLayout;
+}
+
+Layout DefaultPlacements() {
+  Layout layout;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    const ControlSpec& spec = DefaultLayout()[i];
+    layout[i] = Placement{.x = spec.x, .y = spec.y, .scale = spec.scale};
+  }
+  return layout;
+}
+
+std::string FormatLayout(const Layout& layout) {
+  const Layout defaults = DefaultPlacements();
+  std::string text;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    const StoredPlacement stored = ToStored(layout[i]);
+    if (stored == ToStored(defaults[i])) continue;
+    text += std::string(kControlNames[i]) + "=" + std::to_string(stored.x) + "," +
+            std::to_string(stored.y) + "," + std::to_string(stored.scale) + "," +
+            std::to_string(stored.visible) + ";";
+  }
+  return text;
+}
+
+Layout ParseLayout(std::string_view text) {
+  Layout layout = DefaultPlacements();
+  while (!text.empty()) {
+    const size_t end = text.find(';');
+    ParsePlacement(text.substr(0, end), &layout);
+    if (end == std::string_view::npos) break;
+    text.remove_prefix(end + 1);
+  }
+  return layout;
+}
+
+LayoutEditor::LayoutEditor(const Layout& layout, float width, float height, float all_scale)
+    : layout_(layout), width_(width), height_(height), all_scale_(all_scale) {}
+
+bool LayoutEditor::InGroup(size_t index) const {
+  if (selected_ < 0) return false;
+  if (static_cast<size_t>(selected_) == index) return true;
+  return IsDpad(selected()) && IsDpad(ControlAt(index));
+}
+
+bool LayoutEditor::IsSelected(ControlId id) const { return InGroup(static_cast<size_t>(id)); }
+
+float LayoutEditor::Radius(size_t index) const {
+  return DefaultLayout()[index].radius * height_ * all_scale_ * layout_[index].scale;
+}
+
+void LayoutEditor::PointerDown(float x, float y) {
+  dragging_ = false;
+  if (width_ <= 0.0f || height_ <= 0.0f) return;
+  selected_ = FindNearestButton(layout_, x, y, width_, height_, all_scale_, true);
+  dragging_ = selected_ >= 0;
+  last_x_ = x;
+  last_y_ = y;
+}
+
+void LayoutEditor::PointerMove(float x, float y) {
+  if (!dragging_) return;
+  MoveBy(x - last_x_, y - last_y_);
+  last_x_ = x;
+  last_y_ = y;
+}
+
+void LayoutEditor::PointerUp() {
+  if (dragging_) KeepInside();
+  dragging_ = false;
+}
+
+void LayoutEditor::MoveBy(float dx, float dy) {
+  for (size_t i = 0; i < kControlCount; ++i) {
+    if (!InGroup(i)) continue;
+    layout_[i].x += dx / width_;
+    layout_[i].y += dy / height_;
+  }
+}
+
+// Brings the whole group back by the same amount, so the D-pad keeps its shape.
+void LayoutEditor::KeepInside() {
+  float left = 0.0f, right = 0.0f, up = 0.0f, down = 0.0f;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    if (!InGroup(i)) continue;
+    const float r = Radius(i);
+    left = std::max(left, r - layout_[i].x * width_);
+    right = std::max(right, layout_[i].x * width_ + r - width_);
+    up = std::max(up, r - layout_[i].y * height_);
+    down = std::max(down, layout_[i].y * height_ + r - height_);
+  }
+  MoveBy(left > 0.0f ? left : -right, up > 0.0f ? up : -down);
+}
+
+void LayoutEditor::Resize(float step) {
+  if (!has_selection()) return;
+  const float old_scale = layout_[static_cast<size_t>(selected_)].scale;
+  const float new_scale = std::clamp(old_scale + step, kMinControlScale, kMaxControlScale);
+  float centre_x = 0.0f, centre_y = 0.0f;
+  int count = 0;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    if (!InGroup(i)) continue;
+    centre_x += layout_[i].x;
+    centre_y += layout_[i].y;
+    ++count;
+  }
+  centre_x /= static_cast<float>(count);
+  centre_y /= static_cast<float>(count);
+  const float ratio = new_scale / old_scale;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    if (!InGroup(i)) continue;
+    layout_[i].scale = new_scale;
+    layout_[i].x = centre_x + (layout_[i].x - centre_x) * ratio;
+    layout_[i].y = centre_y + (layout_[i].y - centre_y) * ratio;
+  }
+  KeepInside();
+}
+
+void LayoutEditor::ToggleVisible() {
+  if (!CanHide()) return;
+  const bool visible = !layout_[static_cast<size_t>(selected_)].visible;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    if (InGroup(i)) layout_[i].visible = visible;
+  }
+}
+
+void LayoutEditor::ResetAll() {
+  layout_ = DefaultPlacements();
+  selected_ = -1;
+  dragging_ = false;
+}
+
+std::vector<ControlView> LayoutEditor::Controls() const {
+  std::vector<ControlView> views;
+  for (size_t i = 0; i < kControlCount; ++i) {
+    views.push_back(ControlView{
+        .id = ControlAt(i),
+        .x = layout_[i].x * width_,
+        .y = layout_[i].y * height_,
+        .radius = Radius(i),
+        .label = DefaultLayout()[i].label,
+        .pressed = InGroup(i),
+    });
+  }
+  return views;
 }
 
 void ShapeLook(float raw_x, float raw_y, float* out_x, float* out_y) {
@@ -214,7 +416,7 @@ void TouchModel::PointerDown(uint32_t pointer, float x, float y, int64_t now_ms)
   if (FindPointer(pointer)) {
     PointerUp(pointer, now_ms);
   }
-  const int index = FindNearestButton(x, y, width_, height_, settings_.scale);
+  const int index = FindNearestButton(layout_, x, y, width_, height_, settings_.scale, false);
   if (index >= 0) {
     PressControl(pointer, ControlAt(static_cast<size_t>(index)), x, y, now_ms);
     return;
@@ -395,6 +597,8 @@ void TouchModel::AddControl(PadState& state, ControlId id, bool pressed) const {
   } else if (id == ControlId::kAim) {
     const bool aiming = settings_.aim_toggle ? aim_toggle_flag_ : pressed;
     if (aiming) state.left_trigger = kTriggerMax;
+  } else if (id == ControlId::kAimFire) {
+    if (pressed) state.left_trigger = state.right_trigger = kTriggerMax;
   } else if (pressed) {
     state.buttons |= ButtonMask(id);
   }
@@ -514,14 +718,16 @@ std::vector<ControlView> TouchModel::Controls(int64_t now_ms) const {
   std::vector<ControlView> views;
   views.reserve(kControlCount);
   for (const ControlSpec& spec : layout) {
+    const Placement& placement = layout_[static_cast<size_t>(spec.id)];
+    if (!placement.visible) continue;
     const bool toggled_aim = spec.id == ControlId::kAim && settings_.aim_toggle;
     const bool pressed = toggled_aim ? aim_toggle_flag_
                                      : IsHeld(spec.id) || IsPendingForAnyone(spec.id, now_ms);
     views.push_back(ControlView{
         .id = spec.id,
-        .x = spec.x * width_,
-        .y = spec.y * height_,
-        .radius = spec.radius * height_ * settings_.scale,
+        .x = placement.x * width_,
+        .y = placement.y * height_,
+        .radius = spec.radius * height_ * settings_.scale * placement.scale,
         .label = spec.label,
         .pressed = pressed,
     });
