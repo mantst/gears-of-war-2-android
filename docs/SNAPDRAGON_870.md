@@ -11,11 +11,15 @@ The game needs a newer driver than the one the POCO F3 ships with:
 | Driver | Result on the POCO F3 |
 |---|---|
 | The phone's own (512 series) | Crashes. Not solved |
-| Qualcomm v615.65, packaged for AdrenoTools | Works. All results below were measured with it |
+| [Qualcomm v615.65, packaged for AdrenoTools](https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v615.65) | Works. All results below were measured with it |
 | Turnip 24.1 to 27, several builds | Garbage on screen or crashes |
 
-The driver is Qualcomm's and is not part of this repository or its releases. Get the AdrenoTools `.zip`
-yourself, then open **Launch options** (long-press the app icon) > **GPU driver** and choose the file.
+The driver is Qualcomm's and is not part of this repository or its releases. Download
+[`adreno615.65.adpkg.zip`](https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v615.65)
+(K11MCH1's collection, a third-party page), then open **Launch options** (long-press the app icon) > **GPU driver**
+and choose the file; do not unpack it. SHA-256 of the file tested here:
+`4b61a41d68bd937b7597e946d2a5d7ce23f6d43e584674520e2cc69dd503c625`.
+
 The Turnip package included in the APK was chosen by the original project for the Galaxy S25 Ultra; do not
 use it on an Adreno 650.
 

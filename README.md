@@ -3,7 +3,7 @@
 A fork of [santiquiroz/gears-of-war-2-pc-port](https://github.com/santiquiroz/gears-of-war-2-pc-port), which did the hard part: the native port itself. This fork makes its Android version playable on the **Snapdragon 870 (Adreno 650)**: fixes for crashes, flicker and stutter, a menu made for phones, and settings that hold 720p at 30 fps on a POCO F3.
 
 - **You need your own copy of the game.** No game files are included, here or in the releases.
-- **You need a newer GPU driver** than the POCO F3's own. It is not included either.
+- **You need a newer GPU driver** than the POCO F3's own: [Qualcomm v615.65, packaged for AdrenoTools](https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v615.65) (`adreno615.65.adpkg.zip`). It is not included.
 - **Tested on one phone only.** Snapdragon 865 has the same GPU but is untested, like every other phone.
 
 Setup, all changes, measurements and known problems: **[docs/SNAPDRAGON_870.md](docs/SNAPDRAGON_870.md)**. Install steps: [Android](#android-experimental).
