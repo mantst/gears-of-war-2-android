@@ -508,7 +508,6 @@ class Gow2App : public rex::ReXApp {
     for (const auto& quality : rex::glue::graphics_quality::Settings())
       SetLaunchDefault(quality.id.data(), rex::glue::graphics_quality::PresetValue(quality, "low"));
     SetLaunchDefault("gow2_skip_intro_movies", "true");
-    SetLaunchDefault("gow2_show_fps", "true");
     const bool unlock_fps = rex::cvar::Query<bool>("gow2_unlock_fps");
     if (unlock_fps) SetLaunchDefault("present_android_frame_rate", "0");
     // Each occlusion query ends the render pass twice; off cut GPU work 6-12 % with no visible change.

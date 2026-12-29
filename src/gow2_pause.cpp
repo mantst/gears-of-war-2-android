@@ -11,6 +11,7 @@
 #include <rex/kernel/xam/xsession.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
+#include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
 
@@ -81,6 +82,14 @@ void RunBriefly() {
 }
 
 bool WaitWhilePaused() {
+  // No game frame reaches the screen then, so the loading text has to be asked for.
+  if (rex::ui::LoadingHeld()) {
+    static Clock::time_point next{};
+    if (const auto now = Clock::now(); now >= next) {
+      next = now + std::chrono::milliseconds(150);
+      RedrawMenu();
+    }
+  }
   std::unique_lock lock(g_mutex);
   if (!Wanted()) return false;
   if (InNetworkSession()) {

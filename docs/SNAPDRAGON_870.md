@@ -52,6 +52,8 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
   game objects, reading the memory map on every request, and a wide-screen walk while levels load.
 - Shaders and pipelines are built in small portions instead of stopping the game
   (`vulkan_async_translation_budget_ms`, `vulkan_async_end_wait_ms`).
+- After a loading screen the picture is held, for up to 6 seconds, until the new level is complete, instead of
+  showing black objects (`vulkan_async_load_hold_ms`).
 - Memory copies move in front of the open render pass instead of cutting it (`vulkan_hoist_uploads`).
 - Vertices are read directly, simple shader maths is shorter, and waiting threads sleep
   (`vulkan_direct_vertex_fetch`, `vulkan_fast_shader_math`, `gow2_gpu_wait_sleep_us`).
@@ -62,7 +64,7 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
 - Frame rate: 30, 45, 60 or Unlocked. The limit is only a limit; it no longer drops to 30 by itself.
 - Resolution 540p, picture shape, enlarging filter and GSR sharpness settings.
 - FXAA on the 3D scene only, so text stays sharp.
-- Battery temperature next to the frame rate, skip intro videos, a restart question for settings that need
+- Battery temperature next to the frame rate (both off by default), skip intro videos, a restart question for settings that need
   one, turning the screen with the phone, and a new icon.
 
 ## Measurements
@@ -83,7 +85,8 @@ went from 19.6 to 1.6 per 1000 after the stutter fixes (540p, two different play
 - The phone's own driver crashes.
 - The grenade fix held in play, but there has been no systematic long test.
 - The road paint and green edge fixes were not confirmed on the exact spots where the faults were seen.
-- The first time an effect appears it can still cause a short stutter.
+- The first time an effect appears it can still cause a short stutter, and the first load of a level can take a few
+  seconds longer.
 - Only campaign play was tested. The changes to the shared runtime are off on Windows and Linux by
   default, but this fork was not built or tested there: use the original project on a PC.
 
