@@ -27,6 +27,13 @@ use it on an Adreno 650.
 
 The OnePlus 10T (Adreno 730) runs the game with the driver it ships with.
 
+## Free up space after setup
+
+The app copies the game into its own storage. Once the game starts, you can delete the game folder or `.iso`
+that you put on the phone yourself; the folder takes about 6 GB. Keep a backup on your PC. Do not delete
+`Android/data/io.github.mantst.gow2`: that is the copy the game runs from, and uninstalling the app removes it.
+If you copied the game straight into that folder over USB, there is no second copy to delete.
+
 ## Default settings
 
 1280x720 rendering, FXAA, Snapdragon GSR to enlarge the picture, a 30 fps limit, and the Low preset of the

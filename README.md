@@ -137,7 +137,8 @@ Requirements: an arm64 phone with Android 10 or newer and Vulkan, and free space
 
 1. Download `gow2-recomp-<version>-android-arm64.apk` from [this fork's releases](https://github.com/mantst/gears-of-war-2-android/releases/latest) and install it (Android asks you to allow installing apps from your browser or file manager).
 2. Copy your extracted game folder, or the `.iso` of your disc, to the phone.
-3. Open the app and tap **Choose game folder** (and pick that folder) or **Choose .iso file** (the app extracts the image itself; plain, XGD2 and XGD3 images work). The app copies the files into its own storage, which needs as much free space as the game takes, because the game cannot read files through the folder picker. With the folder from step 2 that is two copies; delete yours once the app has finished.
+3. Open the app and tap **Choose game folder** (and pick that folder) or **Choose .iso file** (the app extracts the image itself; plain, XGD2 and XGD3 images work). The app copies the files into its own storage, which needs as much free space as the game takes, because the game cannot read files through the folder picker.
+4. **Free up space: once the game starts, you can delete the game folder or `.iso` you copied to the phone in step 2** (about 6 GB for the folder). The app plays from its own copy. Keep a backup on your PC, and do not delete `Android/data/io.github.mantst.gow2`: that is the app's copy, and uninstalling the app removes it too.
 
 Instead of steps 2-3 you can copy the folder over USB from a PC, so that `default.xex` ends up in `Android/data/io.github.mantst.gow2/files/game/`, then tap **Check again**.
 
