@@ -2,9 +2,11 @@
 
 A fork of [santiquiroz/gears-of-war-2-pc-port](https://github.com/santiquiroz/gears-of-war-2-pc-port), which did the hard part: the native port itself. This fork makes its Android version playable on the **Snapdragon 870 (Adreno 650)**: fixes for crashes, flicker and stutter, a menu made for phones, and settings that hold 720p at 30 fps on a POCO F3.
 
+**[Watch it run on a POCO F3 (YouTube, 5 minutes)](https://youtu.be/kxkJzu0DxOM)**
+
 - **You need your own copy of the game.** No game files are included, here or in the releases.
-- **You need a newer GPU driver** than the POCO F3's own: [Qualcomm v615.65, packaged for AdrenoTools](https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v615.65) (`adreno615.65.adpkg.zip`). It is not included.
-- **Tested on one phone only.** Snapdragon 865 has the same GPU but is untested, like every other phone.
+- **On a Snapdragon 870 you need a newer GPU driver** than the POCO F3's own: [Qualcomm v615.65, packaged for AdrenoTools](https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v615.65) (`adreno615.65.adpkg.zip`). It is not included.
+- **Tested on two phones:** POCO F3 (Snapdragon 870) and OnePlus 10T (Snapdragon 8+ Gen 1, with its own driver). Snapdragon 865 has the same GPU as the 870 but is untested, like every other phone.
 
 Setup, all changes, measurements and known problems: **[docs/SNAPDRAGON_870.md](docs/SNAPDRAGON_870.md)**. Install steps: [Android](#android-experimental).
 
@@ -14,7 +16,7 @@ The fork's changes were written with Claude Code and tested on the phone by its 
 
 ---
 
-*The original project's README follows. It describes version 0.4.23; settings that differ on Android are listed in the page above.*
+*The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.1 is based; settings that differ on Android are listed in the page above.*
 
 # Gears of War 2 — native PC port (unofficial)
 

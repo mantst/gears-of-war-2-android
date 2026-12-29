@@ -49,4 +49,12 @@ public class VersionCompareTest {
         assertFalse(VersionCompare.isNewerThan(null, "0.2.2"));
         assertFalse(VersionCompare.isNewerThan("v0.2.3", null));
     }
+
+    @Test
+    public void forkReleaseIsNewerThanItsBaseAndOlderThanTheNextOne() {
+        assertTrue(VersionCompare.isNewerThan("v0.4.23.1-sd870", "0.4.23"));
+        assertFalse(VersionCompare.isNewerThan("v0.4.23.1-sd870", "0.4.23.1"));
+        assertFalse(VersionCompare.isNewerThan("v0.4.23-sd870", "0.4.23.1"));
+        assertTrue(VersionCompare.isNewerThan("v0.4.24", "0.4.23.1"));
+    }
 }

@@ -742,6 +742,9 @@ class Gow2App : public rex::ReXApp {
     };
     auto quit = [this] {
       app_context().CallInUIThreadDeferred([this] {
+#if defined(__ANDROID__)
+        rex::glue::RemoveLaunchMarker();
+#endif
         if (window()) window()->RequestClose();
       });
     };
@@ -820,6 +823,9 @@ class Gow2App : public rex::ReXApp {
 
   bool OnWindowCloseRequested() override {
     CloseHostPortsBeforeExit();
+#if defined(__ANDROID__)
+    rex::glue::RemoveLaunchMarker();
+#endif
     return true;
   }
 

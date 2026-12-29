@@ -17,6 +17,9 @@ bool TouchscreenPresent();
 float BatteryTemperature();
 // Opens the app again once this process has ended (RestartActivity). False when Android refuses.
 bool RestartApp();
+// For a wanted exit. The process then ends without onPause, where the app removes its marker
+// (LaunchMarker.java); left behind, the next start says that the game closed unexpectedly.
+void RemoveLaunchMarker();
 // Asks for the lowest screen refresh rate that suits a frame limit; 0 = no preference.
 void SetPanelRate(int frames_per_second);
 

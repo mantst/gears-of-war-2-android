@@ -10,6 +10,7 @@
 
 #include "gow2_native_frontend_snapshot.h"
 
+#include <bit>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -432,6 +433,16 @@ NativeDrawSnapshot* AllocateSnapshotLocked() {
 }
 
 void ReadDwords(const uint8_t* base, uint32_t address, uint32_t* out, uint32_t count) {
+  if constexpr (rex::glue::guest::kFlatWords) {
+    // Without 32-bit address wrapping, so that the loop can be vectorised.
+    const uint8_t* const source = base + address;
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t word;
+      std::memcpy(&word, source + i * 4, sizeof(word));
+      out[i] = std::byteswap(word);
+    }
+    return;
+  }
   for (uint32_t i = 0; i < count; ++i) out[i] = LoadU32(base, address + 4 * i);
 }
 

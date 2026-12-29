@@ -20,8 +20,8 @@ cmake_path(GET _android PARENT_PATH GOW2_ROOT)
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GOW2_ROOT}/VERSION")
 file(STRINGS "${GOW2_ROOT}/VERSION" GOW2_VERSION LIMIT_COUNT 1)
-if(NOT GOW2_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
-    message(FATAL_ERROR "VERSION must contain an x.y.z port version; got '${GOW2_VERSION}'")
+if(NOT GOW2_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?$")
+    message(FATAL_ERROR "VERSION must contain an x.y.z or x.y.z.n port version; got '${GOW2_VERSION}'")
 endif()
 
 set(GOW2_REXSDK_DIR "" CACHE PATH "rexglue-sdk source tree with the Android port")

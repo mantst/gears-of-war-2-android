@@ -1,8 +1,10 @@
 # Snapdragon 870 (Adreno 650) build
 
-What this fork changes, how to set it up, what was measured and what is still open. Everything here was
-tested on one phone: a POCO F3 (Snapdragon 870, Adreno 650, Android 13, MIUI) in December 2026. The
-Snapdragon 865 and 865+ have the same GPU, but nobody has tested them yet. Other phones are untested too.
+What this fork changes, how to set it up, what was measured and what is still open. Unless it says
+otherwise, everything here was tested on a POCO F3 (Snapdragon 870, Adreno 650, Android 13, MIUI) in
+December 2026. Since 0.4.23.1 a second phone was tested as well, see [OnePlus 10T](#oneplus-10t). The
+Snapdragon 865 and 865+ have the same GPU as the 870, but nobody has tested them yet. Other phones are
+untested too.
 
 ## GPU driver
 
@@ -23,12 +25,14 @@ and choose the file; do not unpack it. SHA-256 of the file tested here:
 The Turnip package included in the APK was chosen by the original project for the Galaxy S25 Ultra; do not
 use it on an Adreno 650.
 
+The OnePlus 10T (Adreno 730) runs the game with the driver it ships with.
+
 ## Default settings
 
 1280x720 rendering, FXAA, Snapdragon GSR to enlarge the picture, a 30 fps limit, and the Low preset of the
 game's own quality settings. All of it can be changed in **Device Options** (the gear, or press L3 + R3).
 
-These are the defaults on every Android phone, although they were only measured on an Adreno 650. A faster
+These are the defaults on every Android phone, although they were chosen on an Adreno 650. A faster
 phone can take more: try 45, 60 or Unlocked, and a higher game quality.
 
 ## What changed
@@ -46,12 +50,21 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
   (`vulkan_exact_depth_offset`).
 - Ground patches were cut along straight lines below 100 % render scale (`gow2_decal_clip_fix`).
 - Snapdragon GSR drew dots on this GPU; its shader now runs in full precision.
+- The app could crash while closing, and after **Quit game** the next start said that the game had closed
+  unexpectedly (0.4.23.1).
+- The picture turned grey while a controller was in use, from Android's own highlight over the game
+  (0.4.23.1).
 
 **Stutter and speed**
 - Three pieces of the port's own code that made the game thread stop now and then: a search through all
   game objects, reading the memory map on every request, and a wide-screen walk while levels load.
 - Shaders and pipelines are built in small portions instead of stopping the game
   (`vulkan_async_translation_budget_ms`, `vulkan_async_end_wait_ms`).
+- While a new effect is being built, at most one picture is held back; it was three, which could be felt as a
+  freeze (`vulkan_async_max_held_frames`, 0.4.23.1). In return a new effect, such as an explosion, can look
+  incomplete for a moment the first time. Set it to 3 in `gow2.toml` for the old behaviour.
+- The graphics thread spends much less time checking and copying memory, and the audio thread sleeps instead
+  of spinning (0.4.23.1).
 - After a loading screen the screen stays black, for up to 8 seconds, until the new level is complete, instead of
   showing black objects (`vulkan_async_load_hold_ms`). The level and its sound wait as well, except in network
   games.
@@ -81,12 +94,23 @@ cable. Differences under 0.2 W are noise.
 540p instead of 720p used about 0.3 W less. FXAA cost nothing measurable. In play, frames longer than 50 ms
 went from 19.6 to 1.6 per 1000 after the stutter fixes (540p, two different play sessions).
 
+## OnePlus 10T
+
+Snapdragon 8+ Gen 1, Adreno 730, 8 GB, Android 15, the phone's own driver, 720p. Tested with 0.4.23.1 test
+builds.
+
+- Three play sessions, 41 minutes together, without a crash. The 30 fps limit was held 99 % of the time. With
+  the 45 fps limit the average was 43 and it was held about 77 % of the time, down to 30 in the heaviest moments.
+- A steady 60 fps is out of reach in heavy scenes. The busiest view we found went from about 28 to 33 fps with
+  0.4.23.1. There the processor is the limit, not the GPU, so a lower resolution helps little.
+- The phone gets warm without a limit. 30 or 45 fps is a better choice than 60.
+
 ## Still open
 
 - The phone's own driver crashes.
 - The grenade fix held in play, but there has been no systematic long test.
 - The road paint and green edge fixes were not confirmed on the exact spots where the faults were seen.
-- The first time an effect appears it can still cause a short stutter, and the first load of a level can take a few
+- The first time an effect appears it can look incomplete or cause a short stutter, and the first load of a level can take a few
   seconds longer.
 - Only campaign play was tested. The changes to the shared runtime are off on Windows and Linux by
   default, but this fork was not built or tested there: use the original project on a PC.

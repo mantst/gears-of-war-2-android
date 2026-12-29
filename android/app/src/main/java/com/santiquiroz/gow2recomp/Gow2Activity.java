@@ -4,6 +4,7 @@ package com.santiquiroz.gow2recomp;
 
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.net.Uri;
@@ -23,6 +24,7 @@ import com.santiquiroz.gow2recomp.update.UpdateChecker;
 import com.santiquiroz.gow2recomp.update.UpdateInfo;
 
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 
 import java.io.File;
 import java.io.IOException;
@@ -88,6 +90,17 @@ public class Gow2Activity extends SDLActivity
         } else {
             markNativeStarted();
         }
+    }
+
+    /**
+     * Android lays a pale film over a focused view while a controller or keyboard is in use. The game
+     * screen fills the display and always has the focus, so its whole picture turned grey.
+     */
+    @Override
+    protected SDLSurface createSDLSurface(Context context) {
+        SDLSurface surface = super.createSDLSurface(context);
+        surface.setDefaultFocusHighlightEnabled(false);
+        return surface;
     }
 
     /**

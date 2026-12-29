@@ -3,6 +3,7 @@
 // A game-style PC Options menu sharing the runtime's ImGui context.
 #include "gow2_options_overlay.h"
 #include "gow2_pause.h"
+#include "gow2_android_devices.h"
 #include "gow2_host_ui.h"
 #include "gow2_options_actions.h"
 #include "gow2_options_input.h"
@@ -231,7 +232,11 @@ void RequestQuit() {
   if (!runtime || !runtime->app_context()) return;
   runtime->app_context()->CallInUIThread([] {
     auto* current = rex::Runtime::instance();
-    if (current && current->display_window()) current->display_window()->RequestClose();
+    if (!current || !current->display_window()) return;
+#if defined(__ANDROID__)
+    rex::glue::RemoveLaunchMarker();
+#endif
+    current->display_window()->RequestClose();
   });
 }
 

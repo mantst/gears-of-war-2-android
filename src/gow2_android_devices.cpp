@@ -8,7 +8,12 @@
 #include <SDL3/SDL_system.h>
 #include <jni.h>
 
+#include <cstdlib>
+#include <filesystem>
+#include <system_error>
 #include <vector>
+
+#include <rex/logging.h>
 
 namespace rex::glue {
 
@@ -230,6 +235,14 @@ bool RestartApp() {
   if (ClearJavaException(env)) started = false;
   env->PopLocalFrame(nullptr);
   return started;
+}
+
+void RemoveLaunchMarker() {
+  const char* data_dir = std::getenv("REX_EXECUTABLE_FOLDER");  // NativeEnvironment.java
+  if (data_dir == nullptr) return;
+  std::error_code ec;
+  const bool removed = std::filesystem::remove(std::filesystem::path(data_dir) / "launch_in_progress", ec);
+  REXLOG_INFO("Launch marker {}", ec ? ec.message() : removed ? "removed" : "was not there");
 }
 
 void SetPanelRate(int frames_per_second) {

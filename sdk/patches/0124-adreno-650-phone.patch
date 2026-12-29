@@ -212,10 +212,18 @@ index 030832fa..ab76dbf5 100644
    VkPipeline resolve_downscale_pipeline_ = VK_NULL_HANDLE;
    VkBuffer resolve_downscale_buffer_ = VK_NULL_HANDLE;
 diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
-index d3d5f96e..9cabce39 100644
+index d3d5f96e..8a6a9985 100644
 --- a/include/rex/graphics/vulkan/deferred_command_buffer.h
 +++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
-@@ -31,6 +31,16 @@ class DeferredCommandBuffer {
+@@ -18,6 +18,7 @@
+ #include <rex/assert.h>
+ #include <rex/math.h>
+ #include <rex/ui/vulkan/api.h>
++#include <rex/graphics/vulkan/slot_copies.h>
+ 
+ namespace rex::graphics::vulkan {
+ 
+@@ -31,6 +32,16 @@ class DeferredCommandBuffer {
    void Reset();
    void Execute(VkCommandBuffer command_buffer);
  
@@ -232,7 +240,7 @@ index d3d5f96e..9cabce39 100644
    // render_pass_begin->pNext of all barriers must be null.
    void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
                              VkSubpassContents contents) {
-@@ -404,6 +414,7 @@ class DeferredCommandBuffer {
+@@ -404,6 +415,7 @@ class DeferredCommandBuffer {
      kVkSetStencilReference,
      kVkSetStencilWriteMask,
      kVkSetViewport,
@@ -240,18 +248,12 @@ index d3d5f96e..9cabce39 100644
    };
  
    struct CommandHeader {
-@@ -616,6 +627,16 @@ class DeferredCommandBuffer {
+@@ -616,6 +628,10 @@ class DeferredCommandBuffer {
  
    // uintmax_t to ensure uint64_t and pointer alignment of all structures.
    std::vector<uintmax_t> command_stream_;
 +
-+  struct SlotCopy {
-+    VkBuffer src;
-+    VkBuffer dst;
-+    bool barrier_before;  // overwrites a part of what an earlier copy of the slot wrote
-+    std::vector<VkBufferCopy> regions;
-+  };
-+  std::vector<std::vector<SlotCopy>> copy_slots_;
++  SlotCopies copy_slots_;
 +  VkPipelineStageFlags slot_read_stages_ = 0;
 +  VkAccessFlags slot_read_access_ = 0;
  };
@@ -352,6 +354,125 @@ index 5f5c5965..cc967f76 100644
   protected:
    uint32_t GetMaxRenderTargetWidth() const override;
    uint32_t GetMaxRenderTargetHeight() const override;
+diff --git a/include/rex/graphics/vulkan/slot_copies.h b/include/rex/graphics/vulkan/slot_copies.h
+new file mode 100644
+index 00000000..635e419e
+--- /dev/null
++++ b/include/rex/graphics/vulkan/slot_copies.h
+@@ -0,0 +1,113 @@
++#pragma once
++// The copies recorded into the slot before a render pass (see upload_hoist.h). Newer data wins: older
++// regions a new one covers are dropped, the ones it overlaps partially are kept behind a barrier.
++// The includer declares VkBuffer, VkBufferCopy and VkDeviceSize.
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace rex::graphics::vulkan {
++
++struct SlotCopy {
++  VkBuffer src;
++  VkBuffer dst;
++  bool barrier_before;  // overwrites a part of what an earlier copy of the slot wrote
++  std::vector<VkBufferCopy> regions;
++};
++
++class SlotCopies {
++ public:
++  void Reset() { slots_.clear(); }
++
++  size_t NewSlot() {
++    ++stamp_;
++    slots_.emplace_back();
++    return slots_.size() - 1;
++  }
++
++  std::vector<SlotCopy>& operator[](size_t slot) { return slots_[slot]; }
++
++  void Add(size_t slot, VkBuffer src, VkBuffer dst, uint32_t region_count,
++           const VkBufferCopy* regions) {
++    std::vector<SlotCopy>& copies = slots_[slot];
++    bool overlap = false;
++    // Nearly all uploads go to pages the slot has not written yet: no need to look through all
++    // earlier regions then, a big scene has thousands. Only the newest slot keeps its stamps.
++    if (MayOverlap(slot, region_count, regions)) {
++      for (SlotCopy& copy : copies) {
++        if (copy.dst != dst) {
++          continue;
++        }
++        std::erase_if(copy.regions, [&](const VkBufferCopy& old) {
++          for (uint32_t i = 0; i < region_count; ++i) {
++            const VkDeviceSize start = regions[i].dstOffset, end = start + regions[i].size;
++            if (start <= old.dstOffset && old.dstOffset + old.size <= end) {
++              return true;
++            }
++            overlap |= start < old.dstOffset + old.size && old.dstOffset < end;
++          }
++          return false;
++        });
++      }
++    }
++    if (copies.empty() || copies.back().src != src || copies.back().dst != dst || overlap) {
++      copies.push_back({src, dst, overlap, {}});
++    }
++    copies.back().regions.insert(copies.back().regions.end(), regions, regions + region_count);
++  }
++
++  // Joins regions that continue each other in both buffers. Only right before the copy is recorded.
++  static void JoinNeighbours(std::vector<VkBufferCopy>& regions) {
++    if (regions.empty()) {
++      return;
++    }
++    size_t last = 0;
++    for (size_t i = 1; i < regions.size(); ++i) {
++      VkBufferCopy& previous = regions[last];
++      const VkBufferCopy next = regions[i];
++      if (previous.srcOffset + previous.size == next.srcOffset &&
++          previous.dstOffset + previous.size == next.dstOffset) {
++        previous.size += next.size;
++      } else {
++        regions[++last] = next;
++      }
++    }
++    regions.resize(last + 1);
++  }
++
++ private:
++  static constexpr uint32_t kPageLog2 = 12;
++  static constexpr size_t kPages = size_t(1) << (29 - kPageLog2);  // 512 MB of shared memory
++
++  // Marks the pages of the regions as written by the newest slot. False when none was before.
++  bool MayOverlap(size_t slot, uint32_t region_count, const VkBufferCopy* regions) {
++    if (slot + 1 != slots_.size()) {
++      return true;
++    }
++    if (stamps_.empty()) {
++      stamps_.resize(kPages);
++    }
++    bool may_overlap = false;
++    for (uint32_t i = 0; i < region_count; ++i) {
++      if (!regions[i].size) {
++        continue;
++      }
++      const VkDeviceSize first = regions[i].dstOffset >> kPageLog2;
++      const VkDeviceSize last = (regions[i].dstOffset + regions[i].size - 1) >> kPageLog2;
++      for (VkDeviceSize page = first; page <= last; ++page) {
++        // Past the table all pages share the last entry.
++        uint32_t& stamp = stamps_[page < kPages ? size_t(page) : kPages - 1];
++        may_overlap |= stamp == stamp_;
++        stamp = stamp_;
++      }
++    }
++    return may_overlap;
++  }
++
++  std::vector<std::vector<SlotCopy>> slots_;
++  std::vector<uint32_t> stamps_;
++  uint32_t stamp_ = 0;
++};
++
++}  // namespace rex::graphics::vulkan
 diff --git a/include/rex/kernel/xam/xsession.h b/include/rex/kernel/xam/xsession.h
 index 31404d9a..c143531f 100644
 --- a/include/rex/kernel/xam/xsession.h
@@ -604,6 +725,66 @@ index a299db68..c6fea7ff 100644
 +      return base_address;
      }
    }
+ #endif
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index af45df5c..68c6b000 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -452,20 +452,34 @@ class PosixConditionBase {
+   static WaitLocks LockAll(const std::vector<PosixConditionBase*>& handles) {
+     WaitLocks locks;
+     locks.reserve(handles.size());
+-    while (!TryLockAll(handles, locks)) {
++    while (PosixConditionBase* busy = TryLockAll(handles, locks)) {
+       locks.clear();
+-      std::this_thread::yield();
++      busy->SleepUntilUnlocked();
+     }
+     return locks;
+   }
+ 
+-  static bool TryLockAll(const std::vector<PosixConditionBase*>& handles, WaitLocks& locks) {
++  // Returns the handle that another thread has locked, or null when all of them are locked here.
++  static PosixConditionBase* TryLockAll(const std::vector<PosixConditionBase*>& handles,
++                                        WaitLocks& locks) {
+     for (auto* handle : handles) {
+       if (!handle->TryLock(locks)) {
+-        return false;
++        return handle;
+       }
+     }
+-    return true;
++    return nullptr;
++  }
++
++  // A signaling thread wakes the waiter while it still holds the lock. Retrying in a loop until it
++  // lets go kept a core busy for nothing. The caller holds no other lock here, so this cannot
++  // deadlock.
++  void SleepUntilUnlocked() {
++// A robust mutex may come back from a dead owner; TryLock is the one that recovers it.
++#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
++    std::this_thread::yield();
++#else
++    std::lock_guard<std::mutex> lock(mutex_);
++#endif
+   }
+ 
+   bool TryLock(WaitLocks& locks) {
+@@ -966,8 +980,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     sigval value{};
+     value.sival_ptr = this;
+ #if REX_PLATFORM_ANDROID
++    // Bionic aborts the process when asked about a thread that is gone. A thread marks itself
++    // finished under this mutex before it exits, so its handle stays valid while we hold it.
++    std::unique_lock<std::mutex> state_lock(state_mutex_);
++    if (state_ == State::kFinished) {
++      return;
++    }
+     int result = sigqueue(pthread_gettid_np(thread_),
+                           GetSystemSignal(SignalType::kThreadUserCallback), value);
++    state_lock.unlock();
+ #else
+     int result = pthread_sigqueue(thread_, GetSystemSignal(SignalType::kThreadUserCallback), value);
  #endif
 diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
 index 89f2c470..f3895af6 100644
@@ -1105,10 +1286,10 @@ index ad539e44..9664a04b 100644
    }
 diff --git a/src/graphics/upload_hoist.h b/src/graphics/upload_hoist.h
 new file mode 100644
-index 00000000..456afcd6
+index 00000000..3212488e
 --- /dev/null
 +++ b/src/graphics/upload_hoist.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,102 @@
 +#pragma once
 +// Moves shared memory uploads requested inside a render pass to a slot recorded just before that
 +// pass, so the pass is not split (a store and a load of every tile on tiling GPUs). Only valid when
@@ -1131,7 +1312,30 @@ index 00000000..456afcd6
 +inline std::vector<Range> reads;   // by the draws of the open pass, then by the current draw
 +inline size_t draw_first_read = 0;
 +
-+inline void DrawBegin() { draw_first_read = reads.size(); }
++// Which 4 KB pages the earlier draws of the pass read: the ones stamped with the current pass. A big
++// scene reads thousands of ranges per pass, too many to go through for every uploaded page.
++constexpr uint32_t kStampLog2 = 12;
++inline uint32_t stamps[size_t(1) << (32 - kStampLog2)] = {};
++inline uint32_t pass_stamp = 1;
++inline size_t stamped_reads = 0;
++
++inline void DrawBegin() {
++  draw_first_read = reads.size();
++  for (; stamped_reads < draw_first_read; ++stamped_reads) {
++    const Range& read = reads[stamped_reads];
++    const uint64_t last =
++        std::min<uint64_t>(uint64_t(read.first) + read.second - 1, UINT32_MAX) >> kStampLog2;
++    for (uint64_t page = read.first >> kStampLog2; page <= last; ++page) stamps[page] = pass_stamp;
++  }
++}
++
++inline bool ReadByEarlierDraw(uint64_t start, uint64_t stop) {
++  const uint64_t last = std::min<uint64_t>(stop - 1, UINT32_MAX) >> kStampLog2;
++  for (uint64_t page = start >> kStampLog2; page <= last; ++page) {
++    if (stamps[page] == pass_stamp) return true;
++  }
++  return false;
++}
 +
 +inline void Read(uint32_t start, uint32_t length) {
 +  if (!enabled || !length) return;
@@ -1147,6 +1351,8 @@ index 00000000..456afcd6
 +  // The current draw goes to the next pass and has already asked for its memory.
 +  reads.erase(reads.begin(), reads.begin() + std::min(draw_first_read, reads.size()));
 +  draw_first_read = 0;
++  stamped_reads = 0;
++  ++pass_stamp;
 +}
 +
 +// What the GPU has of each page, as last uploaded. Forgotten when the GPU writes.
@@ -1168,6 +1374,7 @@ index 00000000..456afcd6
 +  for (const Range& p : pages) {
 +    for (uint32_t page = p.first; page < p.first + p.second; ++page) {
 +      const uint64_t start = uint64_t(page) << page_log2, stop = start + (uint64_t(1) << page_log2);
++      if (!ReadByEarlierDraw(start, stop)) continue;
 +      for (size_t i = 0; i < end; ++i) {
 +        const uint64_t lo = std::max<uint64_t>(start, reads[i].first);
 +        const uint64_t hi = std::min<uint64_t>(stop, uint64_t(reads[i].first) + reads[i].second);
@@ -1434,7 +1641,7 @@ index 00000000..3909a25c
 +    0x00, 0x00, 0x80, 0x52, 0xFF, 0xFF, 0xFF, 0xFF
 +};
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 26b09d47..d1e23a54 100644
+index 26b09d47..b44bea28 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -9,6 +9,7 @@
@@ -1465,7 +1672,7 @@ index 26b09d47..d1e23a54 100644
 +    .range(0, 1000)
 +    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 +
-+REXCVAR_DEFINE_INT32(vulkan_async_max_held_frames, REX_PHONE_DEFAULT(3, 0), "GPU/Vulkan",
++REXCVAR_DEFINE_INT32(vulkan_async_max_held_frames, REX_PHONE_DEFAULT(1, 0), "GPU/Vulkan",
 +                     "With vulkan_async_skip_incomplete_frames, present an incomplete frame anyway "
 +                     "after skipping this many in a row, 0 - never")
 +    .range(0, 1000)
@@ -2762,7 +2969,7 @@ index 26b09d47..d1e23a54 100644
    // Make sure new descriptor sets are bound to the command buffer.
  
 diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
-index a3a2c1d6..dd223e6d 100644
+index a3a2c1d6..174b8bb9 100644
 --- a/src/graphics/vulkan/deferred_command_buffer.cpp
 +++ b/src/graphics/vulkan/deferred_command_buffer.cpp
 @@ -30,6 +30,28 @@ REXCVAR_DEFINE_BOOL(vulkan_tight_render_area, true, "GPU/Vulkan",
@@ -2794,48 +3001,26 @@ index a3a2c1d6..dd223e6d 100644
  namespace rex::graphics::vulkan {
  
  // Timestamp writes for vulkan_android_pass_timing, encoded as a CmdVkResetQueryPool with this query
-@@ -55,6 +77,40 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
+@@ -55,6 +77,18 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
  
  void DeferredCommandBuffer::Reset() {
    command_stream_.clear();
-+  copy_slots_.clear();
++  copy_slots_.Reset();
 +}
 +
 +size_t DeferredCommandBuffer::CmdCopySlot() {
-+  *reinterpret_cast<uint64_t*>(WriteCommand(Command::kCopySlot, sizeof(uint64_t))) =
-+      copy_slots_.size();
-+  copy_slots_.emplace_back();
-+  return copy_slots_.size() - 1;
++  const size_t slot = copy_slots_.NewSlot();
++  *reinterpret_cast<uint64_t*>(WriteCommand(Command::kCopySlot, sizeof(uint64_t))) = slot;
++  return slot;
 +}
 +
 +void DeferredCommandBuffer::AddSlotCopy(size_t slot, VkBuffer src, VkBuffer dst,
 +                                        uint32_t region_count, const VkBufferCopy* regions) {
-+  std::vector<SlotCopy>& copies = copy_slots_[slot];
-+  // Newer data wins: drop older copies it covers, order the ones it overlaps partially.
-+  bool overlap = false;
-+  for (SlotCopy& copy : copies) {
-+    if (copy.dst != dst) {
-+      continue;
-+    }
-+    std::erase_if(copy.regions, [&](const VkBufferCopy& old) {
-+      for (uint32_t i = 0; i < region_count; ++i) {
-+        const VkDeviceSize start = regions[i].dstOffset, end = start + regions[i].size;
-+        if (start <= old.dstOffset && old.dstOffset + old.size <= end) {
-+          return true;
-+        }
-+        overlap |= start < old.dstOffset + old.size && old.dstOffset < end;
-+      }
-+      return false;
-+    });
-+  }
-+  if (copies.empty() || copies.back().src != src || copies.back().dst != dst || overlap) {
-+    copies.push_back({src, dst, overlap, {}});
-+  }
-+  copies.back().regions.insert(copies.back().regions.end(), regions, regions + region_count);
++  copy_slots_.Add(slot, src, dst, region_count, regions);
  }
  
  void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
-@@ -67,9 +123,151 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -67,9 +101,151 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
    const uintmax_t* stream = command_stream_.data();
    size_t stream_remaining = command_stream_.size();
    DeferredGapCounts* const gap_counts = deferred_gap_counts;
@@ -2987,7 +3172,7 @@ index a3a2c1d6..dd223e6d 100644
    // A lambda, not a helper: the command types are private and the header stays unchanged.
    const auto pass_render_area = [](const uintmax_t* pass_stream, size_t pass_remaining,
                                     const VkRect2D& full, VkRect2D pass_scissor,
-@@ -156,7 +354,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -156,7 +332,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
          } else {
            render_pass_begin_info.pClearValues = nullptr;
          }
@@ -2997,7 +3182,7 @@ index a3a2c1d6..dd223e6d 100644
        } break;
  
        case Command::kVkBeginQuery: {
-@@ -181,16 +381,25 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -181,16 +359,25 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
          dfn.vkCmdBindDescriptorSets(command_buffer, args.pipeline_bind_point, args.layout,
                                      args.first_set, args.descriptor_set_count, descriptor_sets,
                                      args.dynamic_offset_count, dynamic_offsets);
@@ -3023,12 +3208,12 @@ index a3a2c1d6..dd223e6d 100644
        } break;
  
        case Command::kVkBindVertexBuffers: {
-@@ -232,6 +441,40 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -232,6 +419,41 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                  rex::align(sizeof(ArgsVkClearColorImage), alignof(VkImageSubresourceRange))));
        } break;
  
 +      case Command::kCopySlot: {
-+        const auto& copies = copy_slots_[size_t(*reinterpret_cast<const uint64_t*>(stream))];
++        auto& copies = copy_slots_[size_t(*reinterpret_cast<const uint64_t*>(stream))];
 +        if (copies.empty()) {
 +          break;
 +        }
@@ -3040,10 +3225,11 @@ index a3a2c1d6..dd223e6d 100644
 +                                 slot_read_stages_ | VK_PIPELINE_STAGE_TRANSFER_BIT,
 +                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &slot_barrier, 0, nullptr, 0,
 +                                 nullptr);
-+        for (const SlotCopy& copy : copies) {
++        for (SlotCopy& copy : copies) {
 +          if (copy.regions.empty()) {
 +            continue;
 +          }
++          SlotCopies::JoinNeighbours(copy.regions);
 +          if (copy.barrier_before) {
 +            dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
 +                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &slot_barrier, 0,
@@ -3064,7 +3250,7 @@ index a3a2c1d6..dd223e6d 100644
        case Command::kVkCopyBuffer: {
          auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
          if (gap_counts) {
-@@ -286,12 +529,23 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -286,12 +508,23 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
  
        case Command::kVkDraw: {
          auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
@@ -3088,7 +3274,7 @@ index a3a2c1d6..dd223e6d 100644
          dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
                               args.first_index, args.vertex_offset, args.first_instance);
        } break;
-@@ -303,6 +557,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -303,6 +536,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
  
        case Command::kVkEndRenderPass:
          dfn.vkCmdEndRenderPass(command_buffer);
@@ -3096,7 +3282,7 @@ index a3a2c1d6..dd223e6d 100644
          break;
  
        case Command::kVkBeginRendering: {
-@@ -343,11 +598,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -343,11 +577,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
          rendering_info.pColorAttachments = color_attachments;
          rendering_info.pDepthAttachment = depth_attachment;
          rendering_info.pStencilAttachment = stencil_attachment;
@@ -3111,7 +3297,7 @@ index a3a2c1d6..dd223e6d 100644
          break;
  
        case Command::kVkPipelineBarrier: {
-@@ -404,12 +662,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -404,12 +641,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
        case Command::kVkSetBlendConstants: {
          auto& args = *reinterpret_cast<const ArgsVkSetBlendConstants*>(stream);
          dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
@@ -3126,7 +3312,7 @@ index a3a2c1d6..dd223e6d 100644
        } break;
  
        case Command::kVkSetScissor: {
-@@ -418,6 +678,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -418,6 +657,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
              reinterpret_cast<const uint8_t*>(stream) +
              rex::align(sizeof(ArgsVkSetScissor), alignof(VkRect2D)));
          dfn.vkCmdSetScissor(command_buffer, args.first_scissor, args.scissor_count, rects);
@@ -3134,7 +3320,7 @@ index a3a2c1d6..dd223e6d 100644
          if (args.first_scissor == 0 && args.scissor_count >= 1) {
            scissor = rects[0];
            has_scissor = true;
-@@ -427,16 +688,19 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -427,16 +667,19 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
        case Command::kVkSetStencilCompareMask: {
          auto& args = *reinterpret_cast<const ArgsSetStencilMaskReference*>(stream);
          dfn.vkCmdSetStencilCompareMask(command_buffer, args.face_mask, args.mask_reference);
@@ -3154,7 +3340,7 @@ index a3a2c1d6..dd223e6d 100644
        } break;
  
        case Command::kVkSetViewport: {
-@@ -445,6 +709,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -445,6 +688,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                               reinterpret_cast<const VkViewport*>(
                                   reinterpret_cast<const uint8_t*>(stream) +
                                   rex::align(sizeof(ArgsVkSetViewport), alignof(VkViewport))));
