@@ -460,10 +460,14 @@ index a6993832..59ab7536 100644
  
  #if defined(REX_HAS_FIDELITYFX_SDK)
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 988baa15..f64505e2 100644
+index 988baa15..34d3743f 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
-@@ -26,6 +26,8 @@
+@@ -23,12 +23,28 @@
+ #include <rex/logging.h>
+ #include <rex/perf/counter.h>
+ #include <rex/platform.h>
++#include <rex/ui/presenter.h>
  #include <SDL3/SDL.h>
  
  REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
@@ -472,7 +476,23 @@ index 988baa15..f64505e2 100644
  
  namespace rex::audio::sdl {
  
-@@ -184,7 +186,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
++namespace {
++
++// Silence while the picture waits behind a loading screen: the new level is already running, but nobody
++// sees it yet. The game's sound goes on, so it is still in step afterwards. Stepped once per frame of
++// 5.3 ms: about 40 ms down, 340 ms up, which avoids clicks. Audio thread only.
++float LoadingFade() {
++  static float level = 1.0f;
++  level = ui::LoadingHeld() ? std::max(level - 1.0f / 8, 0.0f) : std::min(level + 1.0f / 64, 1.0f);
++  return level;
++}
++
++}  // namespace
++
+ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
+     : AudioDriver(memory), semaphore_(semaphore) {}
+ 
+@@ -184,7 +200,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
    while (additional_amount > 0) {
      static uint32_t sdl_callback_count = 0;
      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
@@ -481,6 +501,27 @@ index 988baa15..f64505e2 100644
        if (sdl_callback_count < 10) {
          REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
          sdl_callback_count++;
+@@ -198,17 +214,18 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+     } else {
+       auto buffer = driver->frames_queued_.front();
+       driver->frames_queued_.pop();
++      const float frame_gain = gain * LoadingFade();
+       if (REXCVAR_GET(audio_mute)) {
+         std::memset(data, 0, len);
+       } else {
+         switch (driver->sdl_device_channels_) {
+           case 2:
+             conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
+-                                                            gain);
++                                                            frame_gain);
+             break;
+           case 6:
+             conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_, mix,
+-                                                            gain);
++                                                            frame_gain);
+             break;
+           default:
+             assert_unhandled_case(driver->sdl_device_channels_);
 diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
 index a299db68..c6fea7ff 100644
 --- a/src/core/memory_posix.cpp
@@ -1370,7 +1411,7 @@ index 00000000..3909a25c
 +    0x00, 0x00, 0x80, 0x52, 0xFF, 0xFF, 0xFF, 0xFF
 +};
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 26b09d47..a0db056d 100644
+index 26b09d47..d1e23a54 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -9,6 +9,7 @@
@@ -1407,7 +1448,7 @@ index 26b09d47..a0db056d 100644
 +    .range(0, 1000)
 +    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 +
-+REXCVAR_DEFINE_INT32(vulkan_async_load_hold_ms, REX_PHONE_DEFAULT(6000, 0), "GPU/Vulkan",
++REXCVAR_DEFINE_INT32(vulkan_async_load_hold_ms, REX_PHONE_DEFAULT(8000, 0), "GPU/Vulkan",
 +                     "After a loading screen, keep it on screen up to this long while many of the new "
 +                     "scene's pipelines are missing, and spend more of each frame on translating "
 +                     "shaders meanwhile, 0 - off")

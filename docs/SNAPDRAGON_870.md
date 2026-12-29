@@ -52,7 +52,8 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
   game objects, reading the memory map on every request, and a wide-screen walk while levels load.
 - Shaders and pipelines are built in small portions instead of stopping the game
   (`vulkan_async_translation_budget_ms`, `vulkan_async_end_wait_ms`).
-- After a loading screen the picture is held, for up to 6 seconds, until the new level is complete, instead of
+- After a loading screen the picture is held, for up to 8 seconds and without sound, until the new level is
+  complete, instead of
   showing black objects (`vulkan_async_load_hold_ms`).
 - Memory copies move in front of the open render pass instead of cutting it (`vulkan_hoist_uploads`).
 - Vertices are read directly, simple shader maths is shorter, and waiting threads sleep
