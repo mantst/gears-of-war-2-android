@@ -518,7 +518,7 @@ public class Gow2Activity extends SDLActivity
 
     private void openUpdateUrl(String url) {
         // Only this repository's releases, whatever the API response says.
-        if (url == null || !url.startsWith("https://github.com/mantst/gears-of-war-2-pc-port/releases/")) {
+        if (url == null || !url.startsWith("https://github.com/mantst/gears-of-war-2-android/releases/")) {
             Log.w(TAG, "ignoring an update link outside the project's releases: " + url);
             return;
         }
