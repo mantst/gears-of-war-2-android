@@ -2,6 +2,7 @@
 //
 // Runs the registered per-frame listeners, then the real UGameEngine::Tick.
 #include "gow2_engine_tick.h"
+#include "gow2_pause.h"
 
 #include <vector>
 
@@ -34,6 +35,10 @@ REX_EXTERN(__imp__sub_824A2EA0);
 
 // UGameEngine::Tick(float): r3 = engine, f1 = delta; called once per frame from UGearEngine::Tick (sub_828A4180).
 REX_HOOK_RAW(sub_824A2EA0) {
+  // The frame after a pause would cover the whole pause: give it a normal length.
+  static bool after_pause = false;
+  if (after_pause && ctx.f1.f64 > 0.1) ctx.f1.f64 = 1.0 / 30.0;
+  after_pause = rex::glue::pause::WaitWhilePaused();
   rex::glue::RunEngineTickListeners(ctx, base);
   __imp__sub_824A2EA0(ctx, base);
 }

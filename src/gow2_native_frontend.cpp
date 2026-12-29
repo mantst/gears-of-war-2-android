@@ -56,6 +56,9 @@ REXCVAR_DEFINE_STRING(gow2_native_frontend, "auto", "Display",
 REXCVAR_DEFINE_BOOL(gow2_native_frontend_suppress, true, "Display",
                     "Native frontend: turn the library's state, constant and shader packets of each rewritten "
                     "draw into NOPs, so they reach the GPU only from the snapshot. Read once at start.");
+REXCVAR_DEFINE_BOOL(gow2_native_frontend_lean, true, "Display",
+                    "Native frontend: skip memory work nobody reads (clearing the snapshot first, copying its block "
+                    "pointers twice, clearing the ring behind a marker, rewriting equal constants). Read once at start.");
 REXCVAR_DEFINE_BOOL(gow2_direct_draws, false, "Testing",
                      "Experimental direct executor (docs/NATIVE_RENDERER_GPULESS_STUDY.md, SDK 0120): the "
                      "guest stops submitting PM4 packets (device flags byte +10940 bit 0x80), draws captured "
@@ -351,8 +354,14 @@ void InitializeMirrorLocked() {
   g_block.fill(nullptr);
 }
 
+bool Lean() {
+  static const bool lean = REXCVAR_GET(gow2_native_frontend_lean);
+  return lean;
+}
+
 void WriteMirror(uint32_t index, uint32_t value) {
   if (index >= kMirrorDwords) return;
+  if (g_work[index] == value && Lean()) return;
   g_work[index] = value;
   g_dirty[index / kBlockDwords] = true;
 }
@@ -585,7 +594,15 @@ void OnDrawUntimed(uint8_t* base, uint32_t device, uint32_t before, DrawFunction
   // The running register state: the shadows at the end of the call (the current fill), then each segment's writes in
   // ring order (sub_829813F0 and Clear write the ring without touching the shadows).
   thread_local NativeDrawSnapshot state;
-  std::memset(&state, 0, sizeof(state));
+  if (Lean()) {
+    // Everything else is filled below, or for each draw in its own snapshot.
+    state.vs_address = state.vs_dwords = 0;
+    state.ps_address = state.ps_dwords = 0;
+    state.flags = 0;
+    state.reserved = 0;
+  } else {
+    std::memset(&state, 0, sizeof(state));
+  }
   state.magic = kSnapshotMagic;
   state.size = uint32_t(sizeof(NativeDrawSnapshot));
   ReadDwords(base, device + kDevSurf, state.surf, 6);
@@ -658,7 +675,15 @@ void OnDrawUntimed(uint8_t* base, uint32_t device, uint32_t before, DrawFunction
         if (snapshot == nullptr) {
           g_arena_full.fetch_add(1, std::memory_order_relaxed);
         } else {
-          std::memcpy(snapshot, &state, sizeof(NativeDrawSnapshot));
+          if (Lean()) {
+            constexpr size_t kBefore = offsetof(NativeDrawSnapshot, alu);
+            constexpr size_t kAfter = offsetof(NativeDrawSnapshot, window_offset);
+            std::memcpy(static_cast<void*>(snapshot), &state, kBefore);
+            std::memcpy(reinterpret_cast<uint8_t*>(snapshot) + kAfter,
+                        reinterpret_cast<const uint8_t*>(&state) + kAfter, sizeof(NativeDrawSnapshot) - kAfter);
+          } else {
+            std::memcpy(snapshot, &state, sizeof(NativeDrawSnapshot));
+          }
           snapshot->sequence = ++g_sequence;
           for (uint32_t b = 0; b < kBlocks; ++b) snapshot->alu[b] = g_block[b];
         }
@@ -694,7 +719,9 @@ void OnDrawUntimed(uint8_t* base, uint32_t device, uint32_t before, DrawFunction
       // sits over stale words.
       compacted[compact_marker + 2] = uint32_t(pointer);
       compacted[compact_marker + 3] = uint32_t(pointer >> 32);
-      for (size_t i = 0; i < compacted.size(); ++i) {
+      // The reader skips the ring behind the marker's four words by the length in its header.
+      const size_t written = Lean() ? std::min(compacted.size(), compact_marker + 4) : compacted.size();
+      for (size_t i = 0; i < written; ++i) {
         if (i != compact_marker) StoreU32(base, segment + 4 * uint32_t(i), compacted[i]);
       }
       StoreU32(base, segment + 4 * uint32_t(compact_marker), compacted[compact_marker]);

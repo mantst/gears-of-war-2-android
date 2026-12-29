@@ -419,6 +419,17 @@ void CaptureLaunch(State& state, const std::vector<Setting>& catalog, const Valu
   }
 }
 
+// Restart now, or play on without the change; Back returns to the menu.
+Outcome HandleRestartPrompt(State& state, Command command) {
+  if (command == Command::kLeft) state.prompt_choice = std::clamp(state.prompt_choice - 1, 0, 1);
+  if (command == Command::kRight) state.prompt_choice = std::clamp(state.prompt_choice + 1, 0, 1);
+  if (command == Command::kBack) state.prompt = Prompt::kNone;
+  if (command != Command::kAccept) return {};
+  state.prompt = Prompt::kNone;
+  if (state.prompt_choice == 0) return {Outcome::Kind::kRunAction, "restart_game"};
+  return {Outcome::Kind::kClose, "restart_later"};
+}
+
 void Open(State& state, const std::vector<Setting>& catalog, const Values& values, const Context& ctx) {
   state.opened.clear();
   for (const auto& s : catalog) {
@@ -438,6 +449,7 @@ Outcome Handle(State& state, Command command, const std::vector<Setting>& catalo
     return outcome;
   }
   if (state.prompt == Prompt::kQuit) return HandleQuitPrompt(state, command);
+  if (state.prompt == Prompt::kRestart) return HandleRestartPrompt(state, command);
   if (command == Command::kQuit) {
     state.prompt = Prompt::kQuit;
     state.prompt_choice = 1;
@@ -472,6 +484,15 @@ Outcome Click(State& state, int row, const std::vector<Setting>& catalog, Values
 Outcome Step(State& state, int row, int direction, const std::vector<Setting>& catalog, Values& values, const Context& ctx) {
   if (direction == 0 || state.prompt != Prompt::kNone || !SelectRow(state, row, catalog, values, ctx)) return {};
   return Handle(state, direction < 0 ? Command::kLeft : Command::kRight, catalog, values, ctx);
+}
+
+Outcome SetFraction(State& state, int row, double fraction, const std::vector<Setting>& catalog, Values& values, const Context& ctx) {
+  if (state.prompt != Prompt::kNone || !SelectRow(state, row, catalog, values, ctx)) return {};
+  const auto* s = SelectedSetting(state, catalog, values, ctx);
+  if (!s || s->kind != Kind::kNumber) return {};
+  double value = s->min + std::clamp(fraction, 0., 1.) * (s->max - s->min);
+  if (s->step > 0) value = s->min + std::round((value - s->min) / s->step) * s->step;
+  return ChangeValue(state, *s, ShortNumber(std::clamp(value, s->min, s->max)), catalog, values, ctx);
 }
 
 void SelectTab(State& state, int tab, const std::vector<Setting>& catalog, const Values& values, const Context& ctx) {

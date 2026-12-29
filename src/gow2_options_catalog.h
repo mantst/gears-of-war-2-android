@@ -102,7 +102,8 @@ enum class TextId : uint8_t {
   kHintQuit,
   kHintPlay,           // the launcher's Back: leave the menu and load the game
   kEditTextTitle, kEditTextOk, kEditTextCancel,
-  kHintMove, kQuitTitle, kQuitConfirm, kQuitCancel, kQuitSavesNote, kOpeningDownload,
+  kHintMove, kQuitTitle, kQuitConfirm, kQuitCancel, kQuitSavesNote,
+  kRestartTitle, kRestartNote, kRestartNow, kRestartLater, kOpeningDownload,
   kCineSkip, kCineHostOnly,
 };
 

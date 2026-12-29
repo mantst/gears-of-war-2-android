@@ -10,6 +10,8 @@ namespace {
 
 constexpr uint16_t kBack = 0x0020;
 constexpr uint16_t kStart = 0x0010;
+constexpr uint16_t kLeftStick = 0x0040;
+constexpr uint16_t kRightStick = 0x0080;
 constexpr int64_t kQuitHoldMs = 700;
 constexpr std::array<Command, 4> kDirections{
     Command::kUp, Command::kDown, Command::kLeft, Command::kRight};
@@ -19,7 +21,8 @@ bool HasButton(const PadSample& pad, uint16_t bit) {
 }
 
 bool HasChord(const PadSample& pad) {
-  return HasButton(pad, kBack) && HasButton(pad, kStart);
+  return (HasButton(pad, kBack) && HasButton(pad, kStart)) ||
+         (HasButton(pad, kLeftStick) && HasButton(pad, kRightStick));
 }
 
 std::array<bool, 4> HeldDirections(const PadSample& pad) {
@@ -83,7 +86,7 @@ bool RepeatGate::Update(bool held, int64_t now_ms) {
   return true;
 }
 
-bool ChordGate::Update(bool a, bool b, int64_t now_ms) {
+bool ChordGate::Update(bool a, bool b, int64_t now_ms, uint64_t hold_ms) {
   if (!a && !b) {
     active_ = latched_ = false;
     return false;
@@ -98,7 +101,7 @@ bool ChordGate::Update(bool a, bool b, int64_t now_ms) {
     started_ms_ = now_ms;
   }
   previous_ms_ = now_ms;
-  if (Elapsed(now_ms, started_ms_) < 300) return false;
+  if (Elapsed(now_ms, started_ms_) < hold_ms) return false;
   latched_ = true;
   return true;
 }
@@ -137,7 +140,10 @@ std::vector<Command> PadReader::Update(const PadSample& pad, int64_t now_ms) {
 }
 
 bool PadReader::ToggleChord(const PadSample& pad, int64_t now_ms) {
-  return chord_.Update(HasButton(pad, kBack), HasButton(pad, kStart), now_ms);
+  // Both gates see every sample; each fires once per press. The sticks fire as soon as both are down.
+  const bool buttons = chord_.Update(HasButton(pad, kBack), HasButton(pad, kStart), now_ms);
+  const bool sticks = stick_chord_.Update(HasButton(pad, kLeftStick), HasButton(pad, kRightStick), now_ms, 0);
+  return buttons || sticks;
 }
 
 void PadReader::Reset(const PadSample& pad) {
@@ -146,6 +152,8 @@ void PadReader::Reset(const PadSample& pad) {
   blocked_directions_ = HeldDirections(pad);
   chord_ = {};
   chord_.latched_ = HasButton(pad, kBack) || HasButton(pad, kStart);
+  stick_chord_ = {};
+  stick_chord_.latched_ = HasButton(pad, kLeftStick) || HasButton(pad, kRightStick);
   quit_holding_ = false;
   quit_latched_ = HasButton(pad, kBack);
   quit_cancelled_ = false;

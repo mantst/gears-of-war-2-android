@@ -131,6 +131,17 @@ void TestSuppressionAndReset() {
   Expect(!reader.ToggleChord({0x0030}, 900), "new chord starts after reset release");
   Expect(reader.ToggleChord({0x0030}, 1200), "new chord fires after reset release");
   Expect(!reader.ToggleChord({0x0030}, 1600), "pad chord fires only once");
+  PadReader sticks;
+  Expect(!sticks.ToggleChord({0x0040}, 90), "one stick waits for the other");
+  Expect(sticks.ToggleChord({0x00C0}, 100), "stick chord fires as soon as both are down");
+  Expect(!sticks.ToggleChord({0x00C0}, 400), "stick chord does not repeat while held");
+  Expect(!sticks.ToggleChord({0x00C0}, 900), "held stick chord fires once");
+  Expect(!sticks.ToggleChord({0x0040}, 1000) && !sticks.ToggleChord({0x0040}, 1400), "one stick does nothing");
+  Expect(!sticks.ToggleChord({0x0050}, 1500) && !sticks.ToggleChord({0x0050}, 1900), "L3 + Start does nothing");
+  sticks.Reset({0x00C0});
+  Expect(!sticks.ToggleChord({0x00C0}, 2000) && !sticks.ToggleChord({0x00C0}, 2400), "sticks held over a reset do not fire");
+  Expect(!sticks.ToggleChord({}, 2500) && sticks.ToggleChord({0x00C0}, 2600) && !sticks.ToggleChord({0x00C0}, 2900), "released sticks can fire again");
+  Expect(sticks.Update({0x10C0}, 3000).empty(), "stick chord suppresses commands");
 }
 
 void TestQuitHold() {

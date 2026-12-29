@@ -4,6 +4,7 @@
 
 #include "gow2_gpu_pick.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -182,17 +183,24 @@ void WidenUiImagesTick(const PPCContext& ctx, uint8_t* base) {
   static std::unordered_map<uint32_t, bool> is_image;  // class pointer -> class is UIImage
   const int width = WidescreenBackBufferWidth();
   if (width <= 1280 || !REXCVAR_GET(gow2_ui_widen)) return;
-  // Widgets appear when a scene opens: walk when the object table grew, and now and then for reused slots.
+  // Widgets appear when a scene opens: look when the object table grew, and now and then for reused slots. While a
+  // level streams in, the table grows in many frames in a row and a walk over all of it takes 5 to 12 ms on a
+  // phone. So the new slots are looked at at once, and the rest in eighths over the next frames.
   static uint32_t last_count = 0;
+  static uint32_t cursor = 0;
+  static uint32_t left = 0;
   const uint32_t table = guest::LoadU32(base, kGObjObjects + 4);
   const bool periodic = (counter++ % 120) == 0;
-  if (table == last_count && !periodic) return;
+  const uint32_t new_from = table > last_count ? last_count : table;
+  if (table != last_count || periodic) left = table;
   last_count = table;
-  auto walk = [&] {
+  if (left == 0) return;
+  auto walk = [&](uint32_t from, uint32_t to) {
     const uint32_t objects = guest::LoadU32(base, kGObjObjects);
     const uint32_t count = guest::LoadU32(base, kGObjObjects + 4);
     if (objects == 0 || count > kMaxObjects) return;
-    for (uint32_t i = 0; i < count; ++i) {
+    to = std::min(to, count);
+    for (uint32_t i = from; i < to; ++i) {
       const uint32_t object = guest::LoadU32(base, objects + 4 * i);
       if (object == 0) continue;
       const uint32_t cls = guest::LoadU32(base, object + kObjClass);
@@ -210,7 +218,15 @@ void WidenUiImagesTick(const PPCContext& ctx, uint8_t* base) {
                     FloatAt(base, object + 72), guest::LoadU32(base, object + 76));
     }
   };
-  (void)guest_call::Guarded(walk);
+  auto step = [&] {
+    if (new_from < table) walk(new_from, table);
+    if (cursor >= table) cursor = 0;
+    const uint32_t part = std::min({left, std::max(table / 8, 2000u), table - cursor});
+    walk(cursor, cursor + part);
+    cursor += part;
+    left -= part;
+  };
+  if (!guest_call::Guarded(step)) left = 0;
 }
 
 [[maybe_unused]] const bool kUiWidenRegistered = (AddEngineTickListener(&WidenUiImagesTick), true);
@@ -389,6 +405,42 @@ uint32_t FindGuestObject(const uint8_t* base, const char* class_name, bool scene
   };
   (void)guest_call::Guarded(walk);
   return found;
+}
+
+bool GuestObjectTracker::Matches(const uint8_t* base, uint32_t object) {
+  const uint32_t cls = guest::LoadU32(base, object + kObjClass);
+  if (cls == 0) return false;
+  const uint32_t name = guest::LoadU32(base, cls + kObjNameIndex);
+  auto it = class_names_.find(name);
+  if (it == class_names_.end()) it = class_names_.emplace(name, NameText(base, name) == class_name_).first;
+  return it->second && ObjectName(base, object).rfind("Default__", 0) != 0 &&
+         (!scene_only_ || guest::LoadU32(base, object + 424) != 0);
+}
+
+uint32_t GuestObjectTracker::Step(const uint8_t* base) {
+  auto step = [&] {
+    const uint32_t objects = guest::LoadU32(base, kGObjObjects);
+    const uint32_t count = guest::LoadU32(base, kGObjObjects + 4);
+    if (objects == 0 || count > kMaxObjects) {
+      object_ = 0;
+      return;
+    }
+    if (object_ != 0) {
+      if (index_ < count && guest::LoadU32(base, objects + 4 * index_) == object_ && Matches(base, object_)) return;
+      object_ = 0;
+      index_ = 0;
+    }
+    if (index_ >= count) index_ = 0;
+    const uint32_t end = std::min(count, index_ + kObjectsPerStep);
+    for (; index_ < end; ++index_) {
+      const uint32_t object = guest::LoadU32(base, objects + 4 * index_);
+      if (object == 0 || !Matches(base, object)) continue;
+      object_ = object;
+      return;
+    }
+  };
+  if (!guest_call::Guarded(step)) object_ = 0;
+  return object_;
 }
 
 }  // namespace rex::glue

@@ -34,7 +34,7 @@ class RepeatGate {
 
 class ChordGate {
  public:
-  bool Update(bool a, bool b, int64_t now_ms);
+  bool Update(bool a, bool b, int64_t now_ms, uint64_t hold_ms = 300);
 
  private:
   friend class PadReader;
@@ -59,7 +59,8 @@ class PadReader {
   bool quit_latched_ = false;
   bool quit_cancelled_ = false;
   int64_t quit_started_ms_ = 0;
-  ChordGate chord_;
+  ChordGate chord_;        // Back + Start
+  ChordGate stick_chord_;  // L3 + R3
 };
 
 }  // namespace rex::glue::options

@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "gow2_android_devices.h"
 #include "gow2_gpu_pick.h"
 #include "gow2_host_line.h"
 #include "gow2_process.h"
@@ -754,6 +755,9 @@ bool RestartGame() {
   argv.push_back(nullptr);
   pid_t child = -1;
   return posix_spawn(&child, exe.c_str(), nullptr, nullptr, argv.data(), environ) == 0;
+#elif defined(__ANDROID__)
+  REXLOG_INFO("PCOPTIONS restarting the app");
+  return RestartApp();
 #else
   return false;
 #endif

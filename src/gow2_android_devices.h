@@ -13,6 +13,12 @@ namespace rex::glue {
 bool PhysicalKeyboardConnected();
 bool ExternalMouseConnected();
 bool TouchscreenPresent();
+// The battery's temperature in degrees Celsius, the one apps may read; 0 when unknown.
+float BatteryTemperature();
+// Opens the app again once this process has ended (RestartActivity). False when Android refuses.
+bool RestartApp();
+// Asks for the lowest screen refresh rate that suits a frame limit; 0 = no preference.
+void SetPanelRate(int frames_per_second);
 
 }  // namespace rex::glue
 

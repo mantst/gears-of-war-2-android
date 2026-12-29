@@ -7,6 +7,7 @@
 // gow2_touch_hide_seconds.
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 namespace rex {
@@ -30,5 +31,11 @@ void AddTouchDriver(rex::RuntimeConfig& config, std::shared_ptr<TouchControls> t
 
 std::unique_ptr<rex::ui::ImGuiDialog> CreateTouchOverlay(rex::ui::ImGuiDrawer* drawer,
                                                          std::shared_ptr<TouchControls> touch);
+
+// Back, Start and the two stick clicks (XInput bits) held on real controllers, taken from the
+// controller events. Always 0 outside Android.
+uint16_t RawMenuButtons();
+// Both stick bits once after both sticks were down together, however short; otherwise 0.
+uint16_t TakeStickPress();
 
 }  // namespace rex::glue

@@ -183,6 +183,66 @@ bool ExternalMouseConnected() {
   return found;
 }
 
+float BatteryTemperature() {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (env == nullptr) return 0.f;
+  if (env->PushLocalFrame(16) != JNI_OK) {
+    ClearJavaException(env);
+    return 0.f;
+  }
+  // registerReceiver(null, filter) returns the sticky ACTION_BATTERY_CHANGED intent.
+  const auto read = [env]() -> jint {
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    jclass filter_class = env->FindClass("android/content/IntentFilter");
+    if (activity == nullptr || filter_class == nullptr) return 0;
+    jmethodID make_filter = env->GetMethodID(filter_class, "<init>", "(Ljava/lang/String;)V");
+    jstring action = env->NewStringUTF("android.intent.action.BATTERY_CHANGED");
+    jstring key = env->NewStringUTF("temperature");
+    if (make_filter == nullptr || action == nullptr || key == nullptr) return 0;
+    jobject filter = env->NewObject(filter_class, make_filter, action);
+    if (filter == nullptr) return 0;
+    jmethodID register_receiver = env->GetMethodID(
+        env->GetObjectClass(activity), "registerReceiver",
+        "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;");
+    if (register_receiver == nullptr) return 0;
+    jobject battery =
+        env->CallObjectMethod(activity, register_receiver, static_cast<jobject>(nullptr), filter);
+    if (env->ExceptionCheck() || battery == nullptr) return 0;
+    jmethodID get_int =
+        env->GetMethodID(env->GetObjectClass(battery), "getIntExtra", "(Ljava/lang/String;I)I");
+    if (get_int == nullptr) return 0;
+    return env->CallIntMethod(battery, get_int, key, jint{0});
+  };
+  const jint tenths = read();
+  const bool failed = ClearJavaException(env);
+  env->PopLocalFrame(nullptr);
+  return failed ? 0.f : static_cast<float>(tenths) / 10.f;
+}
+
+bool RestartApp() {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (env == nullptr || env->PushLocalFrame(8) != JNI_OK) return false;
+  bool started = false;
+  if (jobject activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+    jmethodID restart = env->GetMethodID(env->GetObjectClass(activity), "restartGame", "()Z");
+    if (restart != nullptr) started = env->CallBooleanMethod(activity, restart) == JNI_TRUE;
+  }
+  if (ClearJavaException(env)) started = false;
+  env->PopLocalFrame(nullptr);
+  return started;
+}
+
+void SetPanelRate(int frames_per_second) {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (env == nullptr || env->PushLocalFrame(8) != JNI_OK) return;
+  if (jobject activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+    jmethodID set_rate = env->GetMethodID(env->GetObjectClass(activity), "setPanelRate", "(I)V");
+    if (set_rate != nullptr) env->CallVoidMethod(activity, set_rate, static_cast<jint>(frames_per_second));
+  }
+  ClearJavaException(env);
+  env->PopLocalFrame(nullptr);
+}
+
 bool TouchscreenPresent() {
   JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
   if (env == nullptr) return false;

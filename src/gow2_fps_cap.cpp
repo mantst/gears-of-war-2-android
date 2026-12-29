@@ -3,6 +3,7 @@
 // Frame-rate limiter engine tick listener.
 #include "gow2_fps_cap.h"
 
+#include "gow2_android_devices.h"
 #include "gow2_engine_tick.h"
 
 #ifdef _WIN32
@@ -14,6 +15,7 @@
 #include <time.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -32,6 +34,14 @@ REXCVAR_DEFINE_INT32(gow2_fps_cap, 0, "Display",
                      "limit. Takes effect at once.")
     .range(-1, 1000);
 
+REXCVAR_DEFINE_INT32(gow2_fps_cap_spin_us, 500, "Display",
+                     "Microseconds the frame rate limiter spins at the end of each wait instead of sleeping. "
+                     "Takes effect at once.")
+    .range(0, 2000);
+
+REXCVAR_DEFINE_BOOL(gow2_panel_follows_limit, true, "Display",
+                    "Android: run the screen at the lowest refresh rate (60 Hz or more) that fits the "
+                    "frame limit, to save power");
 REXCVAR_DEFINE_BOOL(gow2_fps_cap_adaptive, false, "Display",
                      "When the frame rate limit cannot be held, step it down to the next rate that "
                      "divides the display refresh (not below 30), and try the higher rate again later. "
@@ -173,7 +183,7 @@ int SnapCapToDisplay(int cap, double* refresh_hz) {
 
 void PreciseSleepNanos(int64_t nanos) {
   if (nanos <= 0) return;
-  constexpr int64_t kSpin = 500000;
+  const int64_t kSpin = int64_t(REXCVAR_GET(gow2_fps_cap_spin_us)) * 1000;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
   if (nanos > kSpin) BulkSleepNanos(nanos - kSpin);
   while (std::chrono::steady_clock::now() < deadline) {
@@ -223,7 +233,7 @@ void FpsCapTick(const PPCContext& ctx, uint8_t* base) {
 #if defined(__ANDROID__)
   const int requested = cap;
   double refresh_hz = 0.0;
-  if (unlocked) cap = SnapCapToDisplay(cap, &refresh_hz);
+  if (unlocked) SnapCapToDisplay(cap, &refresh_hz);  // only the refresh rate: 45 in the menu means 45
 #endif
   bool adaptive_changed = false;
   if (unlocked && REXCVAR_GET(gow2_fps_cap_adaptive) && cap > 0) {
@@ -251,7 +261,25 @@ void FpsCapTick(const PPCContext& ctx, uint8_t* base) {
       adaptive_changed = true;
     }
     cap = adapted;
+  } else if (adaptive_started) {
+    // Start again at the full limit next time instead of at the step reached before.
+    adaptive = {};
+    adaptive_started = false;
   }
+#if defined(__ANDROID__)
+  // A 120 Hz screen showing 30 pictures a second only costs power. Asked again when the limit changes.
+  static int panel_cap = -1;
+  static int64_t panel_asked = 0;
+  const int wanted = REXCVAR_GET(gow2_panel_follows_limit) ? std::max(cap, 0) : 0;
+  const int64_t panel_now = SteadyNowNanos();
+  // At most every two seconds: the adaptive limit may step up and down.
+  if (wanted != panel_cap && (panel_cap < 0 || panel_now - panel_asked >= 2000000000)) {
+    panel_asked = panel_now;
+    panel_cap = wanted;
+    REXLOG_INFO("FPSCAP screen rate asked for {} fps", wanted);
+    SetPanelRate(wanted);
+  }
+#endif
   if (cap <= 0) {
     if (logged_cap != 0) {
       pacer.SleepNanos(0, 0);

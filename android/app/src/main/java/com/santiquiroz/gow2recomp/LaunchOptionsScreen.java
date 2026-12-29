@@ -9,7 +9,6 @@ import android.graphics.Rect;
 import android.net.Uri;
 import android.util.TypedValue;
 import android.view.View;
-import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -47,7 +46,7 @@ final class LaunchOptionsScreen {
     private final Button updateButton;
     private final TextView gpuDriver;
     private final Button gpuDriverRemove;
-    private final List<Choice> choices = new ArrayList<>();
+    private final List<Row> choices = new ArrayList<>();
     private String original = "";
     private boolean loaded;
 
@@ -82,27 +81,23 @@ final class LaunchOptionsScreen {
         column.setPadding(padding, padding, padding, padding);
         column.addView(text(activity.getString(crashed
                 ? R.string.launch_crash_title : R.string.launch_title), 24));
-        addChoice(column, R.string.launch_gpu_sparse, "vulkan_sparse_shared_memory",
-                new int[]{R.string.launch_auto, R.string.launch_on, R.string.launch_off},
-                new String[]{null, "true", "false"});
-        addChoice(column, R.string.launch_resolution, "resolution_scale",
-                new int[]{R.string.launch_auto, R.string.launch_1x, R.string.launch_2x},
-                new String[]{null, "1", "2"});
-        addChoice(column, R.string.launch_filter, "present_effect",
-                new int[]{R.string.launch_auto, R.string.launch_bilinear, R.string.launch_fsr,
-                        R.string.launch_cas, R.string.launch_sgsr},
-                new String[]{null, "\"bilinear\"", "\"fsr\"", "\"cas\"", "\"sgsr\""});
-        addChoice(column, R.string.launch_unlock_fps, "gow2_unlock_fps",
-                new int[]{R.string.launch_auto, R.string.launch_on, R.string.launch_off},
-                new String[]{null, "true", "false"});
-        addChoice(column, R.string.launch_shadows, "gow2_gfx_light_environment_shadows",
-                new int[]{R.string.launch_auto, R.string.launch_on, R.string.launch_off},
-                new String[]{null, "\"on\"", "\"off\""});
-        column.addView(text(activity.getString(R.string.launch_shadows_hint), 14));
-        addGpuDriverRow(column);
-        column.addView(button(R.string.launch_play, v -> start(false)), spaced());
+        LinearLayout row = new LinearLayout(activity);
+        addChoice(row, R.string.launch_resolution, LaunchChoice.RESOLUTION, new int[]{
+                R.string.launch_540p, R.string.launch_612p, R.string.launch_720p, R.string.launch_1080p});
+        addChoice(row, R.string.launch_framerate, LaunchChoice.FRAMERATE, new int[]{
+                R.string.launch_30, R.string.launch_45, R.string.launch_60, R.string.launch_unlocked});
+        addChoice(row, R.string.launch_aspect, LaunchChoice.ASPECT, new int[]{
+                R.string.launch_fullscreen, R.string.launch_original_aspect});
+        column.addView(row);
+        Button play = button(R.string.launch_play, v -> start(false));
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        play.setMinimumHeight(dp(64));
+        // Where a gamepad starts: A plays at once.
+        play.setFocusedByDefault(true);
+        column.addView(play, spaced());
         column.addView(button(R.string.launch_safe_mode, v -> start(true)), spaced());
         column.addView(text(activity.getString(R.string.launch_safe_mode_hint), 14));
+        addGpuDriverRow(column);
         column.addView(button(R.string.launch_reset, v -> reset()), spaced());
         column.addView(button(R.string.launch_share_log, v -> shareLog()), spaced());
         column.addView(updateStatus, spaced());
@@ -137,24 +132,22 @@ final class LaunchOptionsScreen {
         refreshGpuDriver();
     }
 
-    private void addChoice(LinearLayout column, int label, String key, int[] labels,
-            String[] values) {
+    private void addChoice(LinearLayout row, int label, LaunchChoice choice, int[] labels) {
+        LinearLayout cell = new LinearLayout(activity);
+        cell.setOrientation(LinearLayout.VERTICAL);
         TextView title = text(activity.getString(label), 16);
         Spinner spinner = new Spinner(activity);
         spinner.setId(View.generateViewId());
+        spinner.setMinimumHeight(dp(48));
         title.setLabelFor(spinner.getId());
         spinner.setContentDescription(activity.getString(label));
-        String[] entries = new String[labels.length];
-        for (int i = 0; i < labels.length; i++) {
-            entries[i] = activity.getString(labels[i]);
-        }
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(activity,
-                android.R.layout.simple_spinner_item, entries);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(adapter);
-        choices.add(new Choice(key, values, spinner));
-        column.addView(title, spaced());
-        column.addView(spinner);
+        choices.add(new Row(choice, labels, spinner));
+        cell.addView(title);
+        cell.addView(spinner);
+        LinearLayout.LayoutParams params =
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+        params.topMargin = dp(16);
+        row.addView(cell, params);
     }
 
     private void refresh() {
@@ -163,7 +156,7 @@ final class LaunchOptionsScreen {
             File file = settings();
             original = file.exists()
                     ? new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8) : "";
-            for (Choice choice : choices) {
+            for (Row choice : choices) {
                 choice.load(original);
             }
             loaded = true;
@@ -191,7 +184,7 @@ final class LaunchOptionsScreen {
 
     private String selectedSettings() {
         String updated = original;
-        for (Choice choice : choices) {
+        for (Row choice : choices) {
             updated = choice.apply(updated);
         }
         return updated;
@@ -291,55 +284,41 @@ final class LaunchOptionsScreen {
         return Math.round(value * activity.getResources().getDisplayMetrics().density);
     }
 
-    private static final class Choice {
-        private final String key;
-        private final String[] values;
+    private final class Row {
+        private final LaunchChoice choice;
+        private final int[] labels;
         private final Spinner spinner;
         private int initialSelection;
-        private boolean edited;
 
-        Choice(String key, String[] values, Spinner spinner) {
-            this.key = key;
-            this.values = values;
+        Row(LaunchChoice choice, int[] labels, Spinner spinner) {
+            this.choice = choice;
+            this.labels = labels;
             this.spinner = spinner;
-            spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                @Override
-                public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                    if (position != initialSelection) {
-                        edited = true;
-                    }
-                }
-
-                @Override
-                public void onNothingSelected(AdapterView<?> parent) {
-                }
-            });
         }
 
         void load(String toml) {
-            String current = TomlRows.get(toml, key);
-            initialSelection = selectionOf(current);
-            edited = false;
-            spinner.setSelection(initialSelection);
-        }
-
-        private int selectionOf(String current) {
-            for (int i = 1; i < values.length; i++) {
-                if (values[i].equals(current)) {
-                    return i;
-                }
+            int current = choice.selection(toml);
+            List<String> entries = new ArrayList<>();
+            for (int label : labels) {
+                entries.add(activity.getString(label));
             }
-            return 0;
+            // A combination written by hand gets its own entry, so that Play leaves it alone.
+            if (current == LaunchChoice.CUSTOM) {
+                entries.add(activity.getString(R.string.launch_custom));
+                current = labels.length;
+            }
+            ArrayAdapter<String> adapter = new ArrayAdapter<>(activity,
+                    android.R.layout.simple_spinner_item, entries);
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            spinner.setAdapter(adapter);
+            initialSelection = current;
+            spinner.setSelection(current);
         }
 
         String apply(String toml) {
             int selection = spinner.getSelectedItemPosition();
-            // Unknown literals look like Auto until changed, but must survive an untouched row.
-            if (!edited && selection == initialSelection) {
-                return toml;
-            }
-            String value = values[selection];
-            return value == null ? TomlRows.remove(toml, key) : TomlRows.set(toml, key, value);
+            boolean untouched = selection == initialSelection || selection >= labels.length;
+            return untouched ? toml : choice.apply(toml, selection);
         }
     }
 }

@@ -993,6 +993,23 @@ void TestTexturePreloadingControls() {
          "saving does not incorrectly clear the restart requirement");
 }
 
+void TestRestartPrompt() {
+  Fixture restart;
+  restart.state.prompt = Prompt::kRestart;
+  restart.state.prompt_choice = 0;
+  ExpectOutcome(Send(restart, Command::kAccept), Outcome::Kind::kRunAction, "restart_game",
+                "the first choice restarts the game");
+  Fixture later;
+  later.state.prompt = Prompt::kRestart;
+  Send(later, Command::kRight);
+  ExpectOutcome(Send(later, Command::kAccept), Outcome::Kind::kClose, "restart_later",
+                "the second choice plays on");
+  Fixture back;
+  back.state.prompt = Prompt::kRestart;
+  ExpectOutcome(Send(back, Command::kBack), Outcome::Kind::kNone, "", "back returns to the menu");
+  Expect(back.state.prompt == Prompt::kNone, "back closes the restart question");
+}
+
 int main() {
   TestTexturePreloadingControls();
   TestVisibility();
@@ -1010,6 +1027,7 @@ int main() {
   TestSelectionRevalidation();
   TestUnsavedPrompt();
   TestQuitPrompt();
+  TestRestartPrompt();
   TestPointerCommandsAndRows();
   TestInfoAndActionRowsNeverShowChanged();
   TestNrSweetSpot();

@@ -473,6 +473,36 @@ void NoteGamepadEvent(TouchControls& touch, const SDL_Event& event) {
   }
 }
 
+// The menu shortcut buttons of real controllers, from the events themselves.
+std::atomic<uint16_t> g_raw_menu_buttons{0};
+std::atomic<uint16_t> g_stick_press{0};
+
+void NoteMenuButtons(const SDL_Event& event) {
+  if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+    g_raw_menu_buttons.store(0, std::memory_order_relaxed);
+    return;
+  }
+  if (event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_UP) {
+    return;
+  }
+  uint16_t bit = 0;
+  switch (event.gbutton.button) {
+    case SDL_GAMEPAD_BUTTON_BACK: bit = 0x0020; break;
+    case SDL_GAMEPAD_BUTTON_START: bit = 0x0010; break;
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK: bit = 0x0040; break;
+    case SDL_GAMEPAD_BUTTON_RIGHT_STICK: bit = 0x0080; break;
+    default: return;
+  }
+  if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+    const uint16_t held = g_raw_menu_buttons.fetch_or(bit, std::memory_order_relaxed) | bit;
+    if ((bit & 0x00C0) && (held & 0x00C0) == 0x00C0) {
+      g_stick_press.store(0x00C0, std::memory_order_relaxed);
+    }
+  } else {
+    g_raw_menu_buttons.fetch_and(static_cast<uint16_t>(~bit), std::memory_order_relaxed);
+  }
+}
+
 // SDL calls watches when an event is pushed: fingers arrive on the activity's thread as they
 // happen, not after the UI thread's next present, which can take a whole slow game frame.
 bool SDLCALL TouchEventWatch(void* userdata, SDL_Event* event) {
@@ -482,6 +512,7 @@ bool SDLCALL TouchEventWatch(void* userdata, SDL_Event* event) {
     ForwardFinger(touch, event->tfinger);
   } else {
     NoteGamepadEvent(touch, *event);
+    NoteMenuButtons(*event);
   }
   return true;
 }
@@ -724,6 +755,22 @@ class TouchOverlay final : public rex::ui::ImGuiDialog {
 };
 
 }  // namespace
+
+uint16_t TakeStickPress() {
+#if defined(__ANDROID__)
+  return g_stick_press.exchange(0, std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
+
+uint16_t RawMenuButtons() {
+#if defined(__ANDROID__)
+  return g_raw_menu_buttons.load(std::memory_order_relaxed);
+#else
+  return 0;
+#endif
+}
 
 std::shared_ptr<TouchControls> CreateTouchControls(bool has_touchscreen) {
   const std::string mode = REXCVAR_GET(gow2_touch);

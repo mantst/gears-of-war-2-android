@@ -20,6 +20,7 @@
 #include <rex/system.h>
 
 #include "gow2_coalesced.h"
+#include "gow2_graphics_quality.h"
 #include "gow2_widescreen.h"
 #include "gow2_audio_volume.h"
 #include "gow2_native_keys.h"
@@ -55,7 +56,6 @@
 
 #if defined(__ANDROID__)
 #include "gow2_android_devices.h"
-#include "gow2_android_power.h"
 #include "gow2_touch_controls.h"
 #endif
 
@@ -493,15 +493,22 @@ class Gow2App : public rex::ReXApp {
     AddTouchControls(config);
     // A windowed SDL window keeps the status bar on screen (issue #40); fullscreen hides the system bars.
     SetLaunchDefault("fullscreen", "true");
-    // Uncapped, the GPU runs at 99 % until the phone throttles it to a third of its clock; a 45 fps cap
-    // keeps headroom, and the player can still pick 30, 60 or Off.
+    // A steady 30 leaves the phone headroom to stay cool; the player can pick 45, 60 or Unlocked.
     SetLaunchDefault("gow2_unlock_fps", "true");
-    SetLaunchDefault("gow2_fps_cap", "45");
-    SetLaunchDefault("gow2_fps_cap_adaptive", "true");
-    // One pass instead of FSR 1's EASU + RCAS.
+    SetLaunchDefault("gow2_fps_cap", "30");
+    // A limit is only a limit: a game that misses 60 runs at what it reaches, it is not held at 30.
+    SetLaunchDefault("gow2_fps_cap_adaptive", "false");
+    // Sleep instead of spinning while waiting: about 8 % less processor time per frame.
+    SetLaunchDefault("gow2_fps_cap_spin_us", "150");
+    SetLaunchDefault("gow2_gpu_wait_sleep_us", "100");
+    SetLaunchDefault("gow2_gpu_wait_spin_us", "30");
+    // The console's 720 lines, FXAA against jagged edges (graphics_system.cpp) and GSR to enlarge the picture.
     SetLaunchDefault("present_effect", "sgsr");
-    // Rendering the scene at 75 % cuts GPU work per frame by 14 % on an S25 Ultra.
-    SetLaunchDefault("gow2_render_scale", "75");
+    SetLaunchDefault("gow2_render_scale", "100");
+    for (const auto& quality : rex::glue::graphics_quality::Settings())
+      SetLaunchDefault(quality.id.data(), rex::glue::graphics_quality::PresetValue(quality, "low"));
+    SetLaunchDefault("gow2_skip_intro_movies", "true");
+    SetLaunchDefault("gow2_show_fps", "true");
     const bool unlock_fps = rex::cvar::Query<bool>("gow2_unlock_fps");
     if (unlock_fps) SetLaunchDefault("present_android_frame_rate", "0");
     // Each occlusion query ends the render pass twice; off cut GPU work 6-12 % with no visible change.
@@ -788,9 +795,6 @@ class Gow2App : public rex::ReXApp {
     WarnDumpIntoPack(rex::cvar::Query<std::string>("gow2_texture_pack"));
     rex::glue::InstallPromptSwap(game_data_root_);
     rex::glue::InstallInputActivityWatch(window());
-#endif
-#if defined(__ANDROID__)
-    rex::glue::ApplySustainedPerformanceMode();
 #endif
   }
   void OnConfigureFonts(ImFontAtlas* atlas) override {

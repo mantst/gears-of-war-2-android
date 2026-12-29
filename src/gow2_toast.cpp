@@ -38,7 +38,6 @@ constexpr float kFadeInSeconds = 0.25f;  // hides the slide-in starting at x = 1
 
 struct ToastState {
   uint32_t scene = 0;
-  uint32_t counter = 0;
   int last_busy = 0;
   std::chrono::steady_clock::time_point started;
   float written = -1.0f;
@@ -72,13 +71,12 @@ void ToastTick(const PPCContext& ctx, uint8_t* base) {
   (void)ctx;
   static ToastState st;
   const float limit = float(std::clamp(REXCVAR_GET(gow2_toast_seconds), 0.0, 30.0));
-  if (st.scene == 0 || (st.counter % 120) == 0) {
-    const uint32_t found = FindGuestObject(base, "GearUIScene_Toast", true);
-    if (found != st.scene) st.written = -1.0f;
-    st.scene = found;
-  }
-  ++st.counter;
-  if (st.scene == 0 || limit <= 0.0f) return;
+  if (limit <= 0.0f) return;
+  static GuestObjectTracker tracker("GearUIScene_Toast", true);
+  const uint32_t found = tracker.Step(base);
+  if (found != st.scene) st.written = -1.0f;
+  st.scene = found;
+  if (st.scene == 0) return;
   auto body = [&] { Apply(base, st, limit); };
   if (!guest_call::Guarded(body)) st.scene = 0;
 }

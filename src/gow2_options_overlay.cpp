@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Santiago Quiroz Upegui and the gow2-recomp contributors
 // A game-style PC Options menu sharing the runtime's ImGui context.
 #include "gow2_options_overlay.h"
+#include "gow2_pause.h"
 #include "gow2_host_ui.h"
 #include "gow2_options_actions.h"
 #include "gow2_options_input.h"
+#include "gow2_touch_controls.h"
 #include "gow2_cine_hint.h"
 #include "gow2_coop_requests.h"
 #include "gow2_cine_hint_plan.h"
@@ -109,6 +111,13 @@ PadSample CurrentPad() {
   const auto pad = ReadHostPad();
   if (!pad.connected) return {};
   return {pad.buttons, pad.lx, pad.ly};
+}
+
+// The pad plus the shortcut buttons as the controller events report them.
+PadSample ShortcutPad() {
+  PadSample pad = CurrentPad();
+  pad.buttons |= RawMenuButtons();
+  return pad;
 }
 
 bool HostInputsReleased(const ImGuiIO& io) {
@@ -306,7 +315,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 #endif
     BuildContext(touch_, &context_);
     CaptureLaunch(state_, Catalog(), values_);
-    reader_.Reset(CurrentPad());
+    reader_.Reset(ShortcutPad());
     rex::ui::RegisterBind("bind_pc_options", "F10", "Toggle the PC Options menu",
                           [] { TogglePcOptions(OpenSource::kShortcut); });
     rex::ui::RegisterBind("bind_coop_go_to_player1", "F6", "Go to player 1 (campaign co-op)",
@@ -335,13 +344,15 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     releasing_ = false;
     open_ = true;
     focus_ = scroll_selection_ = true;
+    last_input_ms_ = NowMs();
     device_ = StartingDevice(source, touch_);
     { std::lock_guard lock(g_modal_mutex); ++g_generation; }
     SetHostUiOpen(true);
+    pause::SetMenuOpen(true);
     rex::cvar::SetFlagByName("xam_input_block", "true");
     notify_game_ = source != OpenSource::kGameMenu && !launcher_;
     if (notify_game_) NotifyUi(true);
-    reader_.Reset(CurrentPad());
+    reader_.Reset(ShortcutPad());
     REXLOG_INFO("PCOPTIONS open ({})", SourceName(source));
   }
 
@@ -369,11 +380,12 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   void CloseMenu() {
     if (!open_) return;
     open_ = false;
+    pause::SetMenuOpen(false);
     retire_popups_ = true;
     popup_id_.clear();
     releasing_ = true;
     release_deadline_ = NowMs() + 5000;
-    reader_.Reset(CurrentPad());
+    reader_.Reset(ShortcutPad());
     NotifyClosed();
     REXLOG_INFO("PCOPTIONS close");
   }
@@ -394,7 +406,10 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     pad_ = CurrentPad();
     CheckCoopCombo();
     const auto now = NowMs();
-    if (reader_.ToggleChord(pad_, now)) Toggle(OpenSource::kChord);
+    PadSample chord_pad = pad_;
+    chord_pad.buttons |= RawMenuButtons() | TakeStickPress();
+    NoteShortcutButtons(pad_.buttons, RawMenuButtons());
+    if (reader_.ToggleChord(chord_pad, now)) Toggle(OpenSource::kChord);
     ObserveHostResult();
 #ifdef _WIN32
     ObserveTextureBuild();
@@ -414,12 +429,29 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (!open_) { RetirePopups(); return; }
     DrawMenu(io);
     DrawToast(io);
+#if defined(__ANDROID__)
+    // Nothing moves in a menu nobody touches: draw it about 20 times a second instead of 120.
+    if (now - last_input_ms_ > 1500) std::this_thread::sleep_for(std::chrono::milliseconds(45));
+#endif
 #if !defined(__ANDROID__)
     DrawUpdateNotice(io, now);
 #endif
   }
 
  private:
+  // The first presses go to the log: a shortcut that does nothing then shows which side missed it.
+  void NoteShortcutButtons(uint16_t pad, uint16_t raw) {
+    constexpr uint16_t kShortcutButtons = 0x00F0;
+    const uint32_t seen = uint32_t(pad & kShortcutButtons) << 16 | (raw & kShortcutButtons);
+    if (seen == shortcut_seen_ || shortcut_logged_ >= 40) return;
+    shortcut_seen_ = seen;
+    ++shortcut_logged_;
+    REXLOG_INFO("PCOPTIONS shortcut buttons: menu {:02X} controller {:02X}",
+                pad & kShortcutButtons, raw & kShortcutButtons);
+  }
+  uint32_t shortcut_seen_ = 0;
+  int shortcut_logged_ = 0;
+
   void ReleaseInput(bool notify = true) {
     if (!releasing_) return;
     releasing_ = false;
@@ -447,6 +479,15 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (!open_ || !popup_id_.empty()) return;
     scroll_selection_ = true;
     if (LauncherPlays(command)) { Play(); return; }
+#if defined(__ANDROID__)
+    // Changes apply at once, so leaving keeps them, like the phone's own settings. The unsaved prompt
+    // is left for a failed save.
+    if (command == Command::kBack && state_.page == Page::kMain && state_.prompt == Prompt::kNone &&
+        !state_.touched.empty() && Save()) {
+      LeaveMenu();
+      return;
+    }
+#endif
     ApplyOutcome(Handle(state_, command, Catalog(), values_, context_.ctx));
   }
 
@@ -578,15 +619,38 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   void ApplyOutcome(const Outcome& outcome) {
     switch (outcome.kind) {
       case Outcome::Kind::kChanged: Refresh(); break;
-      case Outcome::Kind::kClose: CloseMenu(); break;
+      case Outcome::Kind::kClose:
+        if (outcome.id == "restart_later") { restart_declined_ = PendingLabels(); CloseMenu(); break; }
+        LeaveMenu();
+        break;
       case Outcome::Kind::kSave: Save(); break;
-      case Outcome::Kind::kSaveAndClose: if (Save()) CloseMenu(); break;
+      case Outcome::Kind::kSaveAndClose: if (Save()) LeaveMenu(); break;
       case Outcome::Kind::kEditText: BeginEditor(outcome.id, false); break;
       case Outcome::Kind::kCaptureKey: BeginEditor(outcome.id, true); break;
       case Outcome::Kind::kRunAction: RunAction(outcome.id); break;
       default: break;
     }
   }
+
+  std::vector<std::string> PendingLabels() const {
+    return RestartPending(state_, Catalog(), values_, context_.ctx);
+  }
+
+  // Closes the menu; on a phone it first offers the restart that changed options wait for. Once per
+  // set of options: who chose to play on is asked again only after changing something else.
+  void LeaveMenu() {
+#if defined(__ANDROID__)
+    const auto pending = PendingLabels();
+    if (pending.empty()) restart_declined_.clear();
+    if (!pending.empty() && pending != restart_declined_) {
+      state_.prompt = Prompt::kRestart;
+      state_.prompt_choice = 0;
+      return;
+    }
+#endif
+    CloseMenu();
+  }
+  std::vector<std::string> restart_declined_;
 
   bool Save() {
     if (values_.paths().config_path.empty()) {
@@ -611,6 +675,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 
   void RunAction(const std::string& id) {
     REXLOG_INFO("PCOPTIONS action {}", id);
+    pause::RunBriefly();
 #if !defined(__ANDROID__)
     if (id == "update_download") { OpenDownloadPage(); return; }
     if (id == "update_install") { InstallUpdate(); return; }
@@ -640,7 +705,9 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (id == "restart_game") {
       if (!SaveBeforeExit()) return;
       CloseHostPortsBeforeExit();
-      if (options_actions::RestartGame()) Quit();
+      if (options_actions::RestartGame()) { Quit(); return; }
+      toast_ = context_.ctx.lang == Lang::kEs ? "No se pudo reiniciar el juego" : "Could not restart the game";
+      toast_until_ = NowMs() + 3000;
       return;
     }
     if (id == "gow2_open_texture_packs") { OpenTexturePacks(); return; }
@@ -729,6 +796,8 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 
   void TrackDevice(const ImGuiIO& io) {
+    if (io.MouseDown[0] || io.MouseReleased[0] || pad_.buttons != 0 || std::abs(pad_.lx) > .15f ||
+        std::abs(pad_.ly) > .15f || io.MouseDelta.x != 0 || io.MouseDelta.y != 0) last_input_ms_ = NowMs();
     if (pad_.buttons != previous_pad_.buttons || std::abs(pad_.lx - previous_pad_.lx) > .15f ||
         std::abs(pad_.ly - previous_pad_.ly) > .15f) device_ = Device::kPad;
     previous_pad_ = pad_;
@@ -788,6 +857,232 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     ImGui::End();
   }
 
+#if defined(__ANDROID__)
+  // Landscape phone: tabs down the left, rows on the right, so six rows fit where the PC layout has
+  // three. Sizes are in ImGui's units, about 390 high here; 44 is a comfortable touch target.
+  void DrawMenu(ImGuiIO& io) {
+    const float menu_scale = MenuScale();
+    const float popup_h = io.DisplaySize.y * menu_scale;
+    const float popup_width = std::min(.90f * io.DisplaySize.x, 1.75f * popup_h);
+    // Text and rows are sized from h_: larger than on a PC, where the menu is seen from further away.
+    h_ = popup_h * 1.35f;
+    ImGui::SetNextWindowPos({0, 0});
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    if (focus_) { ImGui::SetNextWindowFocus(); focus_ = false; }
+    constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground;
+    ImGui::Begin("##pc-options", nullptr, flags);
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(8, 8, 8, 236));
+    // Room for a camera hole on either short side.
+    const float edge = std::max(24.f, .045f * io.DisplaySize.x);
+    const float side = std::max(150.f, .2f * io.DisplaySize.x) * std::max(1.f, menu_scale);
+    DrawPhoneTabs({edge, 10.f}, {side, io.DisplaySize.y - 20.f});
+    left_ = edge + side + 18.f;
+    width_ = io.DisplaySize.x - edge - left_;
+    const float footer = 46.f;
+    const float help = .05f * h_ + 20.f;
+    float top = 10.f;
+    top += DrawPhoneHeading(top);
+    const float footer_y = io.DisplaySize.y - footer - 8.f;
+    DrawRowList(top, footer_y - help - 8.f);
+    DrawPhoneHelp({left_, footer_y - help - 2.f}, {width_, help});
+    DrawPhoneFooter(footer_y, footer);
+    h_ = popup_h;
+    width_ = popup_width;
+    left_ = (io.DisplaySize.x - width_) * .5f;
+    if (state_.prompt == Prompt::kUnsaved || ImGui::IsPopupOpen("##unsaved-options")) DrawUnsaved();
+    if (state_.prompt == Prompt::kQuit || ImGui::IsPopupOpen("##quit-options")) DrawQuit();
+    if (state_.prompt == Prompt::kRestart || ImGui::IsPopupOpen("##restart-options")) DrawRestartPrompt();
+    DrawEditor();
+    ImGui::End();
+  }
+
+  void DrawPhoneTabs(ImVec2 pos, ImVec2 size) {
+    const auto tabs = VisibleTabs(Catalog(), values_, context_.ctx);
+    auto* draw = ImGui::GetWindowDrawList();
+    const float title = .032f * h_;
+    DrawText({pos.x + 10.f, pos.y + 4.f}, T(TextId::kTitle), title, kWhite, true);
+    const float quit = 42.f;
+    float y = pos.y + title + 16.f;
+    const float available = pos.y + size.y - quit - 6.f - y;
+    const float height = std::clamp(available / float(std::max<size_t>(1, tabs.size())), 32.f, 46.f);
+    const float font = .03f * h_;
+    for (size_t i = 0; i < tabs.size(); ++i) {
+      const bool selected = state_.tab == static_cast<int>(i);
+      ImGui::PushID(static_cast<int>(i));
+      if (Hit("##tab", {pos.x, y}, {size.x, height}) && !ModalActive()) {
+        SelectTab(state_, static_cast<int>(i), Catalog(), values_, context_.ctx);
+        scroll_selection_ = true;
+      }
+      ImGui::PopID();
+      if (selected) {
+        draw->AddRectFilled({pos.x, y}, {pos.x + size.x, y + height - 2.f}, IM_COL32(179, 25, 27, 90), 4.f);
+        draw->AddRectFilled({pos.x, y}, {pos.x + 4.f, y + height - 2.f}, kRed, 2.f);
+      }
+      DrawText({pos.x + 14.f, y + (height - 2.f - font) * .5f}, TabName(tabs[i], context_.ctx.lang), font,
+               selected ? kWhite : kGray, selected);
+      // The shoulder buttons step through the tabs: say so on the tabs they lead to.
+      const int count = static_cast<int>(tabs.size());
+      if (device_ == Device::kPad && count > 1) {
+        const int index = static_cast<int>(i);
+        const char* key = index == (state_.tab + count - 1) % count ? "LB"
+                          : index == (state_.tab + 1) % count      ? "RB" : nullptr;
+        if (key) DrawCap({pos.x + size.x - 34.f, y + (height - 20.f) * .5f}, key, 12.f);
+      }
+      y += height;
+    }
+    const ImVec2 quit_pos{pos.x, pos.y + size.y - quit};
+    if (Hit("##quit-header", quit_pos, {size.x, quit}) && !ModalActive()) Dispatch(Command::kQuit);
+    draw->AddRect(quit_pos, {quit_pos.x + size.x, quit_pos.y + quit}, IM_COL32(224, 80, 80, 150), 4.f, 0, 1.f);
+    DrawText({quit_pos.x + 14.f, quit_pos.y + (quit - font) * .5f}, T(TextId::kHintQuit), font,
+             IM_COL32(224, 80, 80, 255), true);
+    if (device_ == Device::kPad) {
+      DrawCap({quit_pos.x + size.x - TextWidth("Select", 12.f) - .016f * h_ - 10.f,
+               quit_pos.y + (quit - 20.f) * .5f}, "Select", 12.f);
+      const float progress = reader_.QuitHoldProgress(NowMs());
+      if (progress > 0.f)
+        draw->AddRectFilled({quit_pos.x, quit_pos.y + quit - 3.f},
+                            {quit_pos.x + size.x * progress, quit_pos.y + quit}, IM_COL32(224, 80, 80, 255));
+    }
+  }
+
+  // The sub-page's name, or what still waits for the next start. Returns the height it used.
+  float DrawPhoneHeading(float y) {
+    const float font = .026f * h_;
+    if (state_.page != Page::kMain) {
+      if (Hit("##page-back", {left_, y}, {width_, 34.f}) && !ModalActive()) Dispatch(Command::kBack);
+      DrawTriangle({left_ + 12.f, y + 15.f}, false, kWhite);
+      DrawText({left_ + 28.f, y + 15.f - font * .5f}, T(PageTitle(state_.page)), font, kWhite, true);
+      return 34.f;
+    }
+    const auto pending = RestartPending(state_, Catalog(), values_, context_.ctx);
+    if (pending.empty()) return 0.f;
+    const std::string note = context_.ctx.lang == Lang::kEs
+        ? "Los cambios marcados se aplican al reiniciar el juego."
+        : "The marked changes apply after a restart of the game.";
+    DrawRestartIcon({left_ + 12.f, y + 11.f});
+    DrawText({left_ + 28.f, y + 11.f - font * .5f}, note, font, kAmber);
+    return 26.f;
+  }
+
+  void DrawPhoneHelp(ImVec2 pos, ImVec2 size) {
+    ImGui::GetWindowDrawList()->AddRectFilled(pos, {pos.x + size.x, pos.y + size.y}, IM_COL32(255, 255, 255, 13), 4.f);
+    PushFont(.024f * h_);
+    ImGui::SetCursorScreenPos({pos.x + 10.f, pos.y + 6.f});
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(200, 200, 200, 255));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + size.x - 20.f);
+    const auto help = CurrentHelp(state_, Catalog(), values_, context_.ctx);
+    ImGui::PushClipRect(pos, {pos.x + size.x, pos.y + size.y}, true);
+    ImGui::TextUnformatted(help.data(), help.data() + help.size());
+    ImGui::PopClipRect();
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+  }
+
+  void DrawPhoneFooter(float y, float height) {
+    const bool sub_page = state_.page != Page::kMain;
+    const std::string done = sub_page ? std::string(T(TextId::kHintBack))
+                                      : context_.ctx.lang == Lang::kEs ? "Listo" : "Done";
+    if (device_ == Device::kPad) {
+      constexpr std::array<const char*, 3> keys{"A", "X", "B"};
+      constexpr std::array<Command, 3> commands{Command::kAccept, Command::kResetRow, Command::kBack};
+      constexpr std::array<ImU32, 3> colors{kGreen, IM_COL32(74, 144, 226, 255), IM_COL32(224, 80, 80, 255)};
+      const std::array<std::string_view, 3> labels{T(TextId::kHintChange), T(TextId::kHintDefault), done};
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const ImVec2 pos{left_ + width_ / 3.f * float(i), y};
+        ImGui::PushID(static_cast<int>(i));
+        DrawPadHint({pos.x, pos.y + 8.f}, keys[i], labels[i], colors[i]);
+        if (Hit("##footer", pos, {width_ / 3.f, height}) && !ModalActive()) Dispatch(commands[i]);
+        ImGui::PopID();
+      }
+      return;
+    }
+    PushFont(.028f * h_, true);
+    ImGui::SetCursorScreenPos({left_, y});
+    const bool reset = DrawButton(std::string(T(TextId::kHintDefault)).c_str(), {width_ * .36f, height}, false);
+    ImGui::SetCursorScreenPos({left_ + width_ * .36f + 10.f, y});
+    const bool leave = DrawButton((done + "##done").c_str(), {width_ * .64f - 10.f, height}, true);
+    ImGui::PopFont();
+    if (ModalActive()) return;
+    if (reset) Dispatch(Command::kResetRow);
+    if (leave) Dispatch(Command::kBack);
+  }
+
+  // On/Off rows get a switch and number rows a slider; everything else is drawn like on a PC.
+  bool DrawPhoneRow(const RowView& row, int index) {
+    const auto& setting = *row.setting;
+    if (setting.kind != Kind::kToggle && setting.kind != Kind::kNumber) return false;
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float height = std::max(44.f, .066f * h_);
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float font = .029f * h_;
+    const bool blocked = ModalActive() || row.disabled;
+    auto* draw = ImGui::GetWindowDrawList();
+    ImGui::PushID(index);
+    if (row.selected) DrawSelection(pos, {width, height});
+    const ImU32 color = row.disabled ? IM_COL32(138, 138, 138, 255) : row.selected ? IM_COL32_WHITE : kGray;
+    const auto label = Label(setting, context_.ctx.lang);
+    const float label_x = pos.x + .022f * h_;
+    DrawText({label_x, pos.y + (height - font) * .5f}, label, font, color);
+    const float mark_x = label_x + TextWidth(label, font);
+    if (row.changed) draw->AddCircleFilled({mark_x + 7.f, pos.y + height * .32f}, 2.5f, kAmber);
+    if (row.restart_pending) DrawRestartIcon({mark_x + 20.f, pos.y + height * .5f});
+    const float right = pos.x + width - 18.f;
+    const float middle = pos.y + height * .5f;
+    if (setting.kind == Kind::kToggle) {
+      const bool on = values_.Get(setting.id) == "true";
+      constexpr float kPillWidth = 46.f, kRadius = 12.f;
+      draw->AddRectFilled({right - kPillWidth, middle - kRadius}, {right, middle + kRadius},
+                          on ? kRed : IM_COL32(90, 90, 90, 255), kRadius);
+      draw->AddCircleFilled({on ? right - kRadius : right - kPillWidth + kRadius, middle}, kRadius - 3.f, kWhite);
+      if (Hit("##row", pos, {width, height}) && !blocked)
+        ApplyOutcome(Click(state_, index, Catalog(), values_, context_.ctx));
+    } else {
+      DrawSlider(row, index, pos, {width, height}, right, font, color, blocked);
+    }
+    ImGui::SetCursorScreenPos({pos.x, pos.y + height});
+    ImGui::Dummy({width, 0});
+    if (row.selected && scroll_selection_) ImGui::SetScrollHereY(.5f);
+    ImGui::PopID();
+    return true;
+  }
+
+  // Drag sideways or tap the track; a drag up or down still scrolls the list.
+  void DrawSlider(const RowView& row, int index, ImVec2 pos, ImVec2 size, float right, float font, ImU32 color,
+                  bool blocked) {
+    const auto& setting = *row.setting;
+    const float track_left = pos.x + size.x * .5f;
+    const float track_right = right - 66.f;
+    const float track = std::max(1.f, track_right - track_left);
+    const float middle = pos.y + size.y * .5f;
+    if (Hit("##row", pos, {track_left - 12.f - pos.x, size.y}) && !blocked)
+      ApplyOutcome(Click(state_, index, Catalog(), values_, context_.ctx));
+    const bool tapped = Hit("##slider", {track_left - 12.f, pos.y}, {track + 24.f, size.y});
+    if (ImGui::IsItemActive() && !touch_scrolling_ && !blocked) {
+      const ImVec2 drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.f);
+      if (std::abs(drag.x) > 6.f && std::abs(drag.x) > std::abs(drag.y)) sliding_ = true;
+    }
+    if ((tapped || (ImGui::IsItemActive() && sliding_)) && !blocked) {
+      const float fraction = (ImGui::GetIO().MousePos.x - track_left) / track;
+      ApplyOutcome(SetFraction(state_, index, fraction, Catalog(), values_, context_.ctx));
+    }
+    const auto text = values_.Get(setting.id);
+    char* end = nullptr;
+    const double number = std::strtod(text.c_str(), &end);
+    const double span = setting.max - setting.min;
+    const float filled = end == text.c_str() || span <= 0
+        ? 0.f : static_cast<float>(std::clamp((number - setting.min) / span, 0., 1.));
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled({track_left, middle - 2.f}, {track_right, middle + 2.f}, IM_COL32(255, 255, 255, 50), 2.f);
+    draw->AddRectFilled({track_left, middle - 2.f}, {track_left + track * filled, middle + 2.f}, kRed, 2.f);
+    draw->AddCircleFilled({track_left + track * filled, middle}, 9.f, row.disabled ? kGray : kWhite);
+    const auto value = FormatValue(setting, text, context_.ctx);
+    DrawText({right - TextWidth(value, font), middle - font * .5f}, value, font, color);
+  }
+#else
   void DrawMenu(ImGuiIO& io) {
     h_ = io.DisplaySize.y * MenuScale();
     width_ = std::min(.90f * io.DisplaySize.x, 1.75f * h_);
@@ -813,9 +1108,11 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     DrawFooter();
     if (state_.prompt == Prompt::kUnsaved || ImGui::IsPopupOpen("##unsaved-options")) DrawUnsaved();
     if (state_.prompt == Prompt::kQuit || ImGui::IsPopupOpen("##quit-options")) DrawQuit();
+    if (state_.prompt == Prompt::kRestart || ImGui::IsPopupOpen("##restart-options")) DrawRestartPrompt();
     DrawEditor();
     ImGui::End();
   }
+#endif
 
   void DrawHeader() {
     const float y = .06f * h_;
@@ -834,7 +1131,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   void DrawHeaderQuit() {
     const float height = std::max(44.f,.05f*h_);
     const bool show_key = device_ == Device::kKeyboard || device_ == Device::kPad;
-    const std::string_view key = device_ == Device::kPad ? "View" : "Ctrl+Q";
+    const std::string_view key = device_ == Device::kPad ? "Select" : "Ctrl+Q";
     const auto label = T(TextId::kHintQuit);
     const float font = .022f*h_;
     const float key_width = show_key ? TextWidth(key,font)+.016f*h_ : 0.f;
@@ -913,7 +1210,10 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 
   void DrawRows() {
-    const float top = std::max(.235f*h_,.165f*h_+std::max(44.f,.05f*h_)+12);
+    DrawRowList(std::max(.235f*h_,.165f*h_+std::max(44.f,.05f*h_)+12),BottomY(.67f));
+  }
+
+  void DrawRowList(float top, float bottom) {
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,std::max(6.f,.006f*h_));
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding,3.f);
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg,IM_COL32(0,0,0,0));
@@ -921,15 +1221,15 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered,IM_COL32(190,190,190,153));
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive,kRed);
     ImGui::SetCursorScreenPos({left_, top});
-    const float bottom = BottomY(.67f);
     const float row_height = std::max(44.f,.066f*h_);
     ImGui::BeginChild("##option-rows", {width_, std::max(row_height,bottom-top)}, ImGuiChildFlags_None,
         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNavInputs);
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) touch_scrolling_ = false;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+      touch_scrolling_ = sliding_ = false;
     const auto rows = Rows(state_,Catalog(),values_,context_.ctx);
     for (size_t index=0;index<rows.size();++index) DrawRow(rows[index],static_cast<int>(index));
     const ImGuiIO& io = ImGui::GetIO();
-    if (FingerPointer(io) &&
+    if (FingerPointer(io) && !sliding_ &&
         ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
         ImGui::IsMouseDragging(ImGuiMouseButton_Left, std::max(12.f, .02f*h_))) {
       touch_scrolling_ = true;
@@ -964,6 +1264,9 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       DrawQualityHeading(*row.setting);
       return;
     }
+#if defined(__ANDROID__)
+    if (DrawPhoneRow(row,index)) return;
+#endif
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float row_height = std::max(44.f,.066f*h_);
     const float row_width = ImGui::GetContentRegionAvail().x;
@@ -1284,6 +1587,48 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
         if (clicked) { state_.prompt_choice=i; Dispatch(Command::kAccept); }
       }
       if (state_.prompt != Prompt::kQuit || !open_) ImGui::CloseCurrentPopup();
+    }
+    EndPanel(visible);
+  }
+
+  std::string RestartNames() const {
+    std::string names;
+    for (const auto& label : PendingLabels()) names += (names.empty() ? "" : ", ") + label;
+    return names;
+  }
+
+  void DrawRestartPrompt() {
+    const float width = std::min(width_,1.05f*h_);
+    const std::string names = RestartNames();
+    const float gap = ImGui::GetStyle().ItemSpacing.y;
+    const float height = .044f*h_+PanelTextHeight(T(TextId::kRestartTitle),width)+gap+
+        PanelTextHeight(names,width)+gap+PanelTextHeight(T(TextId::kRestartNote),width)+gap*2+
+        std::max(44.f,.06f*h_);
+    const bool visible = BeginPanel("##restart-options",width,height);
+    if (visible) {
+      if (state_.prompt != Prompt::kRestart) {
+        ImGui::CloseCurrentPopup();
+        EndPanel(visible);
+        return;
+      }
+      const auto title = T(TextId::kRestartTitle);
+      ImGui::TextWrapped("%.*s",static_cast<int>(title.size()),title.data());
+      ImGui::PushStyleColor(ImGuiCol_Text,ImGui::ColorConvertU32ToFloat4(kAmber));
+      ImGui::TextWrapped("%s",names.c_str());
+      ImGui::PopStyleColor();
+      const auto note = T(TextId::kRestartNote);
+      ImGui::TextWrapped("%.*s",static_cast<int>(note.size()),note.data());
+      ImGui::Spacing();
+      constexpr std::array<TextId,2> labels{TextId::kRestartNow,TextId::kRestartLater};
+      for (int i=0;i<2;++i) {
+        if (i) ImGui::SameLine();
+        ImGui::PushID(i);
+        const bool clicked = DrawButton(std::string(T(labels[i])).c_str(),
+            {ImGui::GetWindowWidth()/2-.025f*h_,std::max(44.f,.06f*h_)},state_.prompt_choice == i);
+        ImGui::PopID();
+        if (clicked) { state_.prompt_choice=i; Dispatch(Command::kAccept); }
+      }
+      if (state_.prompt != Prompt::kRestart || !open_) ImGui::CloseCurrentPopup();
     }
     EndPanel(visible);
   }
@@ -1620,6 +1965,8 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   bool focus_ = false;
   bool scroll_selection_ = false;
   bool touch_scrolling_ = false;
+  bool sliding_ = false;
+  int64_t last_input_ms_ = 0;
   bool capture_ = false;
   bool popup_focus_ = false;
   bool shift_ = false;

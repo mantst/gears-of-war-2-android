@@ -33,7 +33,7 @@ struct Context {
 };
 
 enum class Command : uint8_t { kUp, kDown, kLeft, kRight, kAccept, kBack, kTabPrev, kTabNext, kResetRow, kSave, kQuit };
-enum class Prompt : uint8_t { kNone, kUnsaved, kQuit };
+enum class Prompt : uint8_t { kNone, kUnsaved, kQuit, kRestart };
 
 struct State {
   int tab = 0;
@@ -76,6 +76,8 @@ void Open(State& state, const std::vector<Setting>& catalog, const Values& value
 Outcome Handle(State& state, Command command, const std::vector<Setting>& catalog, Values& values, const Context& ctx);
 Outcome Click(State& state, int row, const std::vector<Setting>& catalog, Values& values, const Context& ctx);
 Outcome Step(State& state, int row, int direction, const std::vector<Setting>& catalog, Values& values, const Context& ctx);
+// A slider: the value at fraction 0..1 of a kNumber row's range, rounded to its step.
+Outcome SetFraction(State& state, int row, double fraction, const std::vector<Setting>& catalog, Values& values, const Context& ctx);
 void SelectTab(State& state, int tab, const std::vector<Setting>& catalog, const Values& values, const Context& ctx);
 bool CommitText(State& state, std::string_view id, std::string_view text, const std::vector<Setting>& catalog, Values& values);
 bool CommitKey(State& state, std::string_view id, std::string_view key, const std::vector<Setting>& catalog, Values& values);

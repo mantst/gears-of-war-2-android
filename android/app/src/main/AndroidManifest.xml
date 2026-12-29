@@ -69,6 +69,16 @@
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
         </activity>
+        <!-- Opens the game again after an option that needs a restart. -->
+        <activity
+            android:name=".RestartActivity"
+            android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:process=":restart"
+            android:screenOrientation="sensorLandscape"
+            android:taskAffinity="" />
     </application>
 
 </manifest>

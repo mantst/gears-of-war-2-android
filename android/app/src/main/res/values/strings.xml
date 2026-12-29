@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">gow2-recomp</string>
+    <string name="app_name" translatable="false">gow2-recomp Snapdragon</string>
     <string name="setup_title">Your game files are needed</string>
     <string name="setup_explanation">This app only contains the port\'s own code. To play, you need your own copy of Gears of War 2: the extracted folder that contains default.xex, or the .iso image of your disc.\n\nChoose the folder or the .iso and the app copies or extracts it into its own storage. The game memory-maps its files and Android cannot memory-map files opened through the folder picker, so the copy needs as much free space as the game takes.\n\nYou can also copy the folder yourself, for example over USB from a PC, so that default.xex ends up in:</string>
     <string name="setup_choose_folder">Choose game folder</string>
@@ -15,12 +15,20 @@
     <string name="setup_copy_failed">The copy failed: %1$s</string>
     <string name="launch_title">Launch options</string>
     <string name="launch_crash_title">The game closed unexpectedly last time</string>
-    <string name="launch_gpu_sparse">GPU sparse memory</string>
-    <string name="launch_resolution">Internal resolution</string>
-    <string name="launch_filter">Image filter</string>
-    <string name="launch_unlock_fps">Unlock frame rate</string>
-    <string name="launch_shadows">Object shadows</string>
-    <string name="launch_shadows_hint">On looks better and costs some GPU.</string>
+    <string name="launch_resolution">Resolution</string>
+    <string name="launch_540p">540p</string>
+    <string name="launch_612p">612p</string>
+    <string name="launch_720p">720p (original)</string>
+    <string name="launch_1080p">1080p</string>
+    <string name="launch_framerate">Framerate</string>
+    <string name="launch_30">30</string>
+    <string name="launch_45">45</string>
+    <string name="launch_60">60</string>
+    <string name="launch_unlocked">Unlocked</string>
+    <string name="launch_aspect">Aspect ratio</string>
+    <string name="launch_fullscreen">Fullscreen</string>
+    <string name="launch_original_aspect">16:9 (original)</string>
+    <string name="launch_custom">Custom</string>
     <string name="launch_gpu_driver">GPU driver</string>
     <string name="launch_gpu_driver_system">The phone\'s own driver</string>
     <string name="launch_gpu_driver_choose">Choose a driver (.zip)</string>
@@ -29,18 +37,9 @@
     <string name="launch_gpu_driver_hint">Adreno only. The included Turnip ran faster than the phone\'s driver on the Adreno 830 (Galaxy S25 Ultra) and is untested on other Adreno GPUs. Your own Turnip .zip made for AdrenoTools (meta.json inside) also works. Safe mode starts with the phone\'s driver.</string>
     <string name="launch_gpu_driver_installing">Installing the driver…</string>
     <string name="launch_gpu_driver_failed">Could not install the driver: %1$s</string>
-    <string name="launch_auto">Auto</string>
-    <string name="launch_on">On</string>
-    <string name="launch_off">Off</string>
-    <string name="launch_1x">1x</string>
-    <string name="launch_2x">2x</string>
-    <string name="launch_bilinear">Bilinear</string>
-    <string name="launch_fsr">FSR</string>
-    <string name="launch_cas">CAS</string>
-    <string name="launch_sgsr">Snapdragon GSR</string>
     <string name="launch_play">Play</string>
     <string name="launch_safe_mode">Safe mode</string>
-    <string name="launch_safe_mode_hint">For this launch only: phone driver, sparse memory off, 1x resolution, bilinear filter and object shadows off. Safe mode does not save dropdown changes. Use Play to save them.</string>
+    <string name="launch_safe_mode_hint">For this launch only: the phone\'s own driver and the safest picture settings. Your settings are kept. Use it when the game does not start.</string>
     <string name="launch_reset">Reset settings</string>
     <string name="launch_share_log">Share last log</string>
     <string name="launch_no_log">No log is available.</string>

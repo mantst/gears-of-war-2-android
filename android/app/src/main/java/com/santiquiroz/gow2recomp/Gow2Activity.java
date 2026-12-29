@@ -5,10 +5,10 @@ package com.santiquiroz.gow2recomp;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.PowerManager;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowInsets;
@@ -52,16 +52,6 @@ public class Gow2Activity extends SDLActivity
     private boolean resumed;
     private boolean safeModeEnabled;
 
-    public boolean requestSustainedPerformanceMode(boolean enable) {
-        PowerManager pm = getSystemService(PowerManager.class);
-        boolean supported = pm != null && pm.isSustainedPerformanceModeSupported();
-        if (supported) {
-            runOnUiThread(() -> getWindow().setSustainedPerformanceMode(enable));
-        }
-        Log.i(TAG, "Sustained performance mode requested: " + enable + ", supported: " + supported);
-        return supported;
-    }
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         paths = GamePaths.of(this);
@@ -100,6 +90,15 @@ public class Gow2Activity extends SDLActivity
         }
     }
 
+    /**
+     * SDL asks for "user landscape", which turns the picture with the phone only while the phone's own
+     * auto-rotate is on. A game should turn either way: both landscape sides, whatever that switch says.
+     */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -118,6 +117,7 @@ public class Gow2Activity extends SDLActivity
         if (nativeStarted) {
             createLaunchMarker();
         }
+        setAway(false);
         super.onResume();
         hideSystemBars();
     }
@@ -158,12 +158,69 @@ public class Gow2Activity extends SDLActivity
     @Override
     protected void onPause() {
         resumed = false;
+        setAway(true);
         try {
             launchMarker.delete();
         } catch (IOException e) {
             Log.w(TAG, "could not remove launch marker", e);
         }
         super.onPause();
+    }
+
+    // Stops the game while another app is on screen (gow2_pause.cpp).
+    private void setAway(boolean away) {
+        if (!nativeStarted) {
+            return;
+        }
+        try {
+            nativeSetAway(away);
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "the game library cannot pause", e);
+        }
+    }
+
+    private static native void nativeSetAway(boolean away);
+
+    /** Called by the game (gow2_android_devices.cpp) just before it quits to be opened again. */
+    @SuppressWarnings("unused")
+    public boolean restartGame() {
+        try {
+            startActivity(new Intent(this, RestartActivity.class)
+                    .putExtra(RestartActivity.EXTRA_GAME_PID, android.os.Process.myPid())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not restart the game", e);
+            return false;
+        }
+    }
+
+    /**
+     * Called by the game when its frame limit changes. The screen takes the lowest refresh rate of at
+     * least 60 Hz that shows every picture equally long; 0 leaves the choice to Android.
+     */
+    @SuppressWarnings("unused")
+    public void setPanelRate(int framesPerSecond) {
+        runOnUiThread(() -> {
+            android.view.Display display = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode current = display.getMode();
+            android.view.Display.Mode best = null;
+            for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                if (mode.getPhysicalWidth() != current.getPhysicalWidth()
+                        || mode.getPhysicalHeight() != current.getPhysicalHeight()
+                        || !PanelRate.suits(mode.getRefreshRate(), framesPerSecond)) {
+                    continue;
+                }
+                if (best == null || mode.getRefreshRate() < best.getRefreshRate()) {
+                    best = mode;
+                }
+            }
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            params.preferredDisplayModeId = best == null ? 0 : best.getModeId();
+            getWindow().setAttributes(params);
+            Log.i(TAG, "Screen rate for " + framesPerSecond + " fps: "
+                    + (best == null ? "no preference" : best.getRefreshRate() + " Hz"));
+        });
     }
 
     private boolean shouldShowLaunchOptions(boolean crashed) {
@@ -461,7 +518,7 @@ public class Gow2Activity extends SDLActivity
 
     private void openUpdateUrl(String url) {
         // Only this repository's releases, whatever the API response says.
-        if (url == null || !url.startsWith("https://github.com/santiquiroz/gears-of-war-2-pc-port/releases/")) {
+        if (url == null || !url.startsWith("https://github.com/mantst/gears-of-war-2-pc-port/releases/")) {
             Log.w(TAG, "ignoring an update link outside the project's releases: " + url);
             return;
         }

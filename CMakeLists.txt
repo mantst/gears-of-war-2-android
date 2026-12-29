@@ -57,6 +57,7 @@ set(GOW2_SOURCES
     src/gow2_test_input_hook.cpp
     # Stage 2 test tooling (d-tools): dev only, every piece off unless its gow2_dev_* setting is set.
     src/gow2_engine_tick_hook.cpp
+    src/gow2_decal_clip.cpp
     src/gow2_dev_commands.cpp
     src/gow2_dev_guest_calls.cpp
     src/gow2_dev_commands_hook.cpp
@@ -70,6 +71,8 @@ set(GOW2_SOURCES
     src/gow2_toml_edit.cpp
     src/gow2_user_config.cpp
     src/gow2_options_catalog.cpp
+    src/gow2_options_phone.cpp
+    src/gow2_pause.cpp
     src/gow2_options_model.cpp
     src/gow2_options_input.cpp
     src/gow2_options_values.cpp

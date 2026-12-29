@@ -2,6 +2,12 @@
 // Copyright (c) 2026 Santiago Quiroz Upegui and the gow2-recomp contributors
 // PC Options menu data: every row in on-screen order, plus the UI strings.
 #include "gow2_options_catalog.h"
+
+#if defined(__ANDROID__)
+#include <utility>
+
+#include "gow2_options_phone.h"
+#endif
 #include "gow2_graphics_quality.h"
 
 namespace rex::glue::options {
@@ -142,7 +148,7 @@ void AddDisplay(std::vector<Setting>& out) {
       .label_es = "Límite de fps adaptativo",
       .help_en =
           "When the game cannot hold the frame rate limit, step it down to the next even rate (for "
-          "example 45 to 40 or 30) and try the higher one again later. On by default on Android.",
+          "example 45 to 40 or 30) and try the higher one again later.",
       .help_es =
           "Cuando el juego no logra sostener el límite de fps, lo baja al siguiente ritmo parejo "
           "(por ejemplo de 45 a 40 o 30) y vuelve a probar el más alto después. Activado por "
@@ -917,17 +923,6 @@ void AddGraphicsPatches(std::vector<Setting>& out) {
                  "to Off so Build texture pack finds them.",
       .help_es = "Guarda cada textura nueva en textures\\4D53082D\\dump para hacer packs. Vuelca con Pack de "
                  "texturas en Desactivado para que Crear pack de texturas las encuentre."});
-  out.push_back(Setting{
-      .id = "gow2_android_sustained_performance",
-      .tab = Tab::kGraphics,
-      .kind = Kind::kToggle,
-      .apply = Apply::kRestart,
-      .platforms = kAndroid,
-      .label_en = "Sustained performance",
-      .label_es = "Rendimiento sostenido",
-      .help_en = "Asks Android for steady clocks: fewer drops when the phone is hot, a lower peak.",
-      .help_es =
-          "Le pide a Android relojes estables: menos caídas con el teléfono caliente, un pico más bajo."});
   out.push_back(Setting{
       .id = "gow2_system_settings",
       .tab = Tab::kGraphics,
@@ -2139,11 +2134,11 @@ void AddSystem(std::vector<Setting>& out) {
       .label_en = "Open this menu",
       .label_es = "Abrir este menú",
 #if defined(__ANDROID__)
-      .help_en = "Gear, or Back + Start on a controller, or Options > Device Options in the game.",
-      .help_es = "Engranaje, o Back + Start en el mando, u Opciones > Opciones del dispositivo en el juego."});
+      .help_en = "Gear, or press both sticks (L3 + R3) or Select + Start on a controller, or Options > Device Options in the game.",
+      .help_es = "Engranaje, o pulsa ambos sticks (L3 + R3) o Select + Start en el mando, u Opciones > Opciones del dispositivo en el juego."});
 #else
-      .help_en = "F10, or Back + Start on a controller, or Options > PC Options in the game.",
-      .help_es = "F10, o Back + Start en el mando, u Opciones > Opciones de PC en el juego."});
+      .help_en = "F10, or press both sticks (L3 + R3) or Back + Start on a controller, or Options > PC Options in the game.",
+      .help_es = "F10, o pulsa ambos sticks (L3 + R3) o Back + Start en el mando, u Opciones > Opciones de PC en el juego."});
 #endif
 }
 
@@ -2163,7 +2158,11 @@ std::vector<Setting> BuildCatalog() {
   AddSaves(out);
   AddAudio(out);
   AddSystem(out);
+#if defined(__ANDROID__)
+  return PhoneCatalog(std::move(out));
+#else
   return out;
+#endif
 }
 
 }  // namespace
@@ -2260,6 +2259,15 @@ std::string_view Text(TextId id, Lang lang) {
       return Pick("Quit", "Salir", lang);
     case TextId::kQuitCancel:
       return Pick("Cancel", "Cancelar", lang);
+    case TextId::kRestartTitle:
+      return Pick("Restart the game to apply your changes?", "¿Reiniciar el juego para aplicar los cambios?", lang);
+    case TextId::kRestartNote:
+      return Pick("Progress since the last checkpoint is lost.",
+                  "Se pierde el progreso desde el último punto de control.", lang);
+    case TextId::kRestartNow:
+      return Pick("Restart now", "Reiniciar ahora", lang);
+    case TextId::kRestartLater:
+      return Pick("Play without them", "Jugar sin ellos", lang);
     case TextId::kQuitSavesNote:
       return Pick("Your changes are saved first.", "Tus cambios se guardan antes de salir.", lang);
     case TextId::kOpeningDownload:

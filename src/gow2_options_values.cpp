@@ -18,6 +18,7 @@
 #include "gow2_nr_bridge_path.h"
 #include "gow2_graphics_quality.h"
 #include "gow2_options_actions.h"
+#include "gow2_options_phone.h"
 #include "gow2_options_values_text.h"
 #include "gow2_recomplauncher.h"
 #include "gow2_script_patch_groups.h"
@@ -96,6 +97,9 @@ Names CompositeNames(std::string_view id) {
     for (const auto& setting : graphics_quality::Settings()) names.push_back(setting.id);
     return names;
   }
+  if (id == "phone_resolution") return {"resolution_scale", "gow2_render_scale"};
+  if (id == "phone_framerate") return {"gow2_unlock_fps", "gow2_fps_cap"};
+  if (id == "phone_aspect") return {"gow2_widescreen", "present_letterbox"};
   if (id == "window_mode") return {"fullscreen", "fullscreen_exclusive"};
   if (id == "window_size") return {"window_width", "window_height"};
   if (id == "upscaler" || id == "upscaler_dlss") return {"gow2_temporal", "gow2_upscaler"};
@@ -118,6 +122,9 @@ std::string RowValue(std::string_view id, ReadValue read) {
     return graphics_quality::DetectPreset(read);
 #endif
   }
+  if (id == "phone_resolution") return PhoneResolution(read("resolution_scale"), read("gow2_render_scale"));
+  if (id == "phone_framerate") return PhoneFramerate(read("gow2_unlock_fps"), read("gow2_fps_cap"));
+  if (id == "phone_aspect") return PhoneAspect(read("gow2_widescreen"), read("present_letterbox"));
   if (id == "window_mode")
     return values_text::WindowMode(read("fullscreen"), read("fullscreen_exclusive"));
   if (id == "window_size")
@@ -139,6 +146,12 @@ bool SetPair(std::string_view first, std::string_view first_value,
   if (!rex::cvar::GetFlagInfo(first) || !rex::cvar::GetFlagInfo(second)) return false;
   if (!SetCvar(first, first_value)) return false;
   return SetCvar(second, second_value);
+}
+
+bool SetPhoneResolution(std::string_view value) {
+  const auto [resolution_scale, render_scale] = PhoneResolutionScales(value);
+  if (resolution_scale.empty()) return false;
+  return SetPair("resolution_scale", resolution_scale, "gow2_render_scale", render_scale);
 }
 
 bool SetWindowMode(std::string_view value) {
@@ -183,6 +196,12 @@ bool SetQualityPreset(std::string_view preset) {
 bool SetRow(std::string_view id, std::string_view value) {
   if (IsReadOnly(id)) return false;
   if (id == "gow2_gfx_preset") return SetQualityPreset(value);
+  if (id == "phone_resolution") return SetPhoneResolution(value);
+  if (id == "phone_framerate") return SetPair("gow2_unlock_fps", "true", "gow2_fps_cap", value);
+  if (id == "phone_aspect") {
+    const auto [widescreen, letterbox] = PhoneAspectRows(value);
+    return SetPair("gow2_widescreen", widescreen, "present_letterbox", letterbox);
+  }
   if (id == "window_mode") return SetWindowMode(value);
   if (id == "window_size") return SetWindowSize(value);
   if (id == "upscaler" || id == "upscaler_dlss") return SetUpscaler(value);
@@ -450,9 +469,9 @@ std::string CvarValues::Get(std::string_view id) const {
   if (id == "config_path") return Utf8Path(paths_.config_path);
   if (id == "version") return GOW2_VERSION;
 #if defined(__ANDROID__)
-  if (id == "menu_shortcut") return Localized("Gear · Back + Start", "Engranaje · Back + Start");
+  if (id == "menu_shortcut") return Localized("Gear · L3 + R3", "Engranaje · L3 + R3");
 #else
-  if (id == "menu_shortcut") return "F10 · Back + Start";
+  if (id == "menu_shortcut") return "F10 · L3 + R3 · Back + Start";
 #endif
   if (IsReadOnly(id)) return {};
   return RowValue(id, CurrentValue);
@@ -466,7 +485,11 @@ bool CvarValues::Set(std::string_view id, std::string_view value) {
 
 std::string CvarValues::Default(std::string_view id) const {
   if (IsReadOnly(id)) return {};
+#if defined(__ANDROID__)
+  if (id == "gow2_gfx_preset") return "low";
+#else
   if (id == "gow2_gfx_preset") return "auto";
+#endif
   return RowValue(id, DefaultValue);
 }
 

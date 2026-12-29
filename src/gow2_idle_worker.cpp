@@ -14,8 +14,16 @@ REXCVAR_DEFINE_BOOL(gow2_idle_worker_sleep, true, "GameFixes",
                     "empty instead of yielding in a loop, which used a whole CPU core. Takes "
                     "effect at once.");
 
+#if defined(__ANDROID__)
+#define GOW2_IDLE_WORKER_US 2000
+#else
+#define GOW2_IDLE_WORKER_US 1000
+#endif
+REXCVAR_DEFINE_INT32(gow2_idle_worker_us, GOW2_IDLE_WORKER_US, "GameFixes",
+                     "Microseconds the idle queued-work thread sleeps between looks at its queue")
+    .range(250, 4000);
+
 inline constexpr uint32_t kWorkerIdleYieldReturn = 0x82334B14;
-inline constexpr int64_t kIdleSleepNanos = 1000000;
 
 REX_EXTERN(__imp__sub_82AA85B8);
 // Guest Sleep(ms) (r3 = ms; 0 = yield).
@@ -28,8 +36,9 @@ REX_HOOK_RAW(sub_82AA85B8) {
   static bool logged = false;
   if (!logged) {
     logged = true;
-    REXLOG_INFO("IDLEWORKER sleeping {} ms when the queued-work thread is idle", 1);
+    REXLOG_INFO("IDLEWORKER sleeping {} us when the queued-work thread is idle",
+                REXCVAR_GET(gow2_idle_worker_us));
   }
-  rex::glue::BulkSleepNanos(kIdleSleepNanos);
+  rex::glue::BulkSleepNanos(int64_t{REXCVAR_GET(gow2_idle_worker_us)} * 1000);
   ctx.r3.u64 = 0;
 }
