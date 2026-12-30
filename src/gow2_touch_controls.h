@@ -29,6 +29,7 @@ class TouchControls;
 
 namespace touch {
 struct ControlView;
+struct LookAngles;
 }
 
 // Null when gow2_touch is off, or auto without a touchscreen.
@@ -42,6 +43,10 @@ std::unique_ptr<rex::ui::ImGuiDialog> CreateTouchOverlay(rex::ui::ImGuiDrawer* d
 
 // Uses a layout text (touch::FormatLayout) from now on. UI thread.
 void ApplyTouchLayout(const std::string& text);
+// How far the drags since the last call turn the camera (touch::TouchModel::TakeLook). Any thread.
+touch::LookAngles TakeTouchLook();
+// Whether the game's own stick dead zone is off, so that the on-screen stick needs one.
+void SetTouchDeadZone(bool needed);
 // One on-screen button; k turns the view's pixels into ImGui units.
 void DrawTouchButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha);
 

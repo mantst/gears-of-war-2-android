@@ -78,6 +78,13 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
 - Memory copies move in front of the open render pass instead of cutting it (`vulkan_hoist_uploads`).
 - Vertices are read directly, simple shader maths is shorter, and waiting threads sleep
   (`vulkan_direct_vertex_fetch`, `vulkan_fast_shader_math`, `gow2_gpu_wait_sleep_us`).
+- Objects behind walls are left out (`gow2_hide_occluded`, 0.4.23.3). The game draws everything in view, hidden or not.
+  The app shrinks the depth of a frame shortly before and leaves out what is surely behind it; moving objects get
+  extra room. If something is missing in the picture, set it to `false` and report it.
+- Shaders are built for the one byte order the game's vertices use (`vulkan_specialize_vertex_endian`, 0.4.23.3).
+- On the Adreno 650 and 730, memory that did not change is no longer sent to the GPU again every frame
+  (`clear_memory_page_state`, 0.4.23.3). Other phones keep the safe setting: it was made for stretched characters
+  seen on an Adreno 740.
 
 **Menus and controls**
 - Device Options made for touch and a gamepad, without the settings that do nothing on a phone. The game
@@ -91,6 +98,15 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
   a target button aims and shoots with one finger, and the buttons have a new default layout (0.4.23.2).
 - A notice, shown once, on phones that this fork was not tested on (0.4.23.2).
 - The launch options page shows the GPU driver version of the last game start (0.4.23.2).
+- Gamepad: the game gets the newest stick position; it used the average since the last frame, 12 to 13 ms old at 30 fps
+  (`gow2_quick_sticks`, `gow2_quick_events`, 0.4.23.3).
+- Gamepad: one dead zone setting per stick, 0.15, in place of the game's own fixed 0.3 (`pad_left_dead_zone`,
+  `pad_right_dead_zone`, 0.4.23.3). Raise it if the camera or your character moves by itself.
+- Touch: **Look sensitivity** works. A drag turns the camera by an angle, 100 degrees per screen height at 1x; before, an
+  ordinary drag was already at full speed. The game's own invert setting does not act on touch drags
+  (`gow2_touch_direct_look`, 0.4.23.3).
+- Device Options has a black background. On the POCO F3 at 120 Hz the dark grey one changed its shade with every button
+  press, because the phone jumps between 60 and 120 Hz (0.4.23.3).
 
 ## Reporting a problem
 
@@ -119,6 +135,16 @@ cable. Differences under 0.2 W are noise.
 540p instead of 720p used about 0.3 W less. FXAA cost nothing measurable. In play, frames longer than 50 ms
 went from 19.6 to 1.6 per 1000 after the stutter fixes (540p, two different play sessions).
 
+Speed changes of 0.4.23.3, measured with its test builds in the busiest view we know (the hospital), player standing,
+no frame limit, one or a few runs each:
+
+| Change | POCO F3 | OnePlus 10T |
+|---|---|---|
+| Hidden objects left out, 720p | about 29 to 42 fps | about 40 to 54 fps |
+| Memory not sent again | about 28 to 31 fps (720p) | about 31 to 42 fps (540p) |
+
+The gains differ from place to place: in an open view little is hidden.
+
 ## OnePlus 10T
 
 Snapdragon 8+ Gen 1, Adreno 730, 8 GB, Android 15, the phone's own driver, 720p. Tested with 0.4.23.1 test
@@ -138,6 +164,8 @@ each time: Android ran out of memory at least once. A device this small cannot r
 ## Still open
 
 - The phone's own driver crashes.
+- Leaving out hidden objects was played on both phones, but not in every level.
+- Device Options leaves a line a few pixels wide at the left and right screen edge where the game shows through (0.4.23.3).
 - The grenade fix held in play, but there has been no systematic long test.
 - The road paint and green edge fixes were not confirmed on the exact spots where the faults were seen.
 - The first time an effect appears it can look incomplete or cause a short stutter, and the first load of a level can take a few

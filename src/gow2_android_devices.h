@@ -24,6 +24,8 @@ bool ShowProblemReport();
 void RemoveLaunchMarker();
 // Asks for the lowest screen refresh rate that suits a frame limit; 0 = no preference.
 void SetPanelRate(int frames_per_second);
+// Stick movement at once instead of with the next screen refresh (Android 11+). False when that is not possible.
+bool SetQuickPadEvents(bool on);
 
 }  // namespace rex::glue
 

@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.InputDevice;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -253,6 +254,16 @@ public class Gow2Activity extends SDLActivity
             Log.i(TAG, "Screen rate for " + framesPerSecond + " fps: "
                     + (best == null ? "no preference" : best.getRefreshRate() + " Hz"));
         });
+    }
+
+    /** Called by the game: joystick events as they come, not collected until the next screen refresh. */
+    public boolean setQuickPadEvents(boolean on) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || mSurface == null) {
+            return false;
+        }
+        runOnUiThread(() -> mSurface.requestUnbufferedDispatch(
+                on ? InputDevice.SOURCE_CLASS_JOYSTICK : InputDevice.SOURCE_CLASS_NONE));
+        return true;
     }
 
     private boolean shouldShowLaunchOptions(boolean crashed) {

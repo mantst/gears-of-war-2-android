@@ -251,7 +251,7 @@ int CountPage(options::Page page) {
 void TestCounts() {
   Expect(CountTab(options::Tab::kDisplay) == 17, "display has 17 rows including the aspect ratio, the field of view, HDR and its brightness settings, the menu size, keep 16:9 shape, the frame counter and the adaptive frame rate limit");
   Expect(CountTab(options::Tab::kGraphics) == 62, "graphics has 62 rows including frame generation, keep original menus, the graphics API, renderer, draw source, anti-aliasing, quality heading, preset, render scale, 24 settings, texture pack, its folder, the pack builder, five neural filter rows and three preloading controls");
-  Expect(CountTab(options::Tab::kControls) == 16, "controls has 16 rows (controller buttons page and gyro aiming added)");
+  Expect(CountTab(options::Tab::kControls) == 18, "controls has 18 rows (controller buttons page, gyro aiming and the phone's two dead zones added)");
   Expect(CountTab(options::Tab::kTouch) == 7, "touch has 7 rows including the button layout");
   Expect(CountTab(options::Tab::kMultiplayer) == 18, "multiplayer has 18 rows including friendly fire, Go to player 1 and its key and controller rows, players 3+ dying ends the game and the four-player split-screen toggle");
   Expect(CountTab(options::Tab::kSaves) == 6, "saves has 6 rows including all chapters unlocked");

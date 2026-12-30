@@ -78,6 +78,9 @@ void ApplyMenuStyleScale() {
   if (!captured) {
     base_style = ImGui::GetStyle();
     captured = true;
+#if defined(__ANDROID__)
+    base_style.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.f, 0.f, 0.f, .5f);  // black like the menu
+#endif
   }
   ImGui::GetStyle() = base_style;
   const float scale = MenuScale();
@@ -898,7 +901,9 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       return;
     }
     auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(8, 8, 8, 236));
+    // Black, not dark grey: some phones jump between 60 and 120 Hz with every press whatever the app asks for,
+    // and an OLED screen shows dark grey a little lighter at one of the two. Black pixels are off at both.
+    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(0, 0, 0, 255));
     // Room for a camera hole on either short side.
     const float edge = std::max(24.f, .045f * io.DisplaySize.x);
     const float side = std::max(150.f, .2f * io.DisplaySize.x) * std::max(1.f, menu_scale);
@@ -1113,7 +1118,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 
   void DrawPhoneHelp(ImVec2 pos, ImVec2 size) {
-    ImGui::GetWindowDrawList()->AddRectFilled(pos, {pos.x + size.x, pos.y + size.y}, IM_COL32(255, 255, 255, 13), 4.f);
+    ImGui::GetWindowDrawList()->AddRect(pos, {pos.x + size.x, pos.y + size.y}, IM_COL32(255, 255, 255, 60), 4.f);
     PushFont(.024f * h_);
     ImGui::SetCursorScreenPos({pos.x + 10.f, pos.y + 6.f});
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(200, 200, 200, 255));
@@ -1621,8 +1626,13 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const auto display = ImGui::GetIO().DisplaySize;
     ImGui::SetNextWindowPos({display.x*.5f,display.y*.5f},ImGuiCond_Always,{.5f,.5f});
     ImGui::SetNextWindowSize({width,std::min(height,display.y*.94f)});
+#if defined(__ANDROID__)
+    ImGui::PushStyleColor(ImGuiCol_WindowBg,IM_COL32(0,0,0,255));
+    ImGui::PushStyleColor(ImGuiCol_Border,ImVec4(1.f,1.f,1.f,.35f));
+#else
     ImGui::PushStyleColor(ImGuiCol_WindowBg,IM_COL32(20,20,20,247));
     ImGui::PushStyleColor(ImGuiCol_Border,ImVec4(1.f,1.f,1.f,.08f));
+#endif
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{.022f*h_,.022f*h_});
     ImGui::OpenPopup(id);
     const bool visible = ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoSavedSettings);

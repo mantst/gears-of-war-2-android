@@ -272,6 +272,21 @@ void SetPanelRate(int frames_per_second) {
   env->PopLocalFrame(nullptr);
 }
 
+bool SetQuickPadEvents(bool on) {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (env == nullptr || env->PushLocalFrame(8) != JNI_OK) return false;
+  bool done = false;
+  if (jobject activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+    jmethodID set = env->GetMethodID(env->GetObjectClass(activity), "setQuickPadEvents", "(Z)Z");
+    if (set != nullptr) {
+      done = env->CallBooleanMethod(activity, set, static_cast<jboolean>(on ? JNI_TRUE : JNI_FALSE)) == JNI_TRUE;
+    }
+  }
+  if (ClearJavaException(env)) done = false;
+  env->PopLocalFrame(nullptr);
+  return done;
+}
+
 bool TouchscreenPresent() {
   JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
   if (env == nullptr) return false;

@@ -365,6 +365,14 @@ class Gow2App : public rex::ReXApp {
 #endif
     if (!coalesced.summary.empty()) REXLOG_INFO("{}", coalesced.summary);
     coalesced_hashes_ = coalesced.hashes;
+#if defined(__ANDROID__)
+    // Two pads rested still at 0.05; 0.15 leaves room for worn ones. Should the game keep its own 0.3, that is enough.
+    rex::glue::SetTouchDeadZone(coalesced.no_stick_dead_zone);
+    for (const char* stick : {"pad_left_dead_zone", "pad_right_dead_zone"})
+      SetLaunchDefault(stick, coalesced.no_stick_dead_zone ? "0.15" : "0.00");
+    REXLOG_INFO("DEADZONE the game's own {}, left {:.2f}, right {:.2f}", coalesced.no_stick_dead_zone ? "off" : "on",
+                rex::cvar::Query<double>("pad_left_dead_zone"), rex::cvar::Query<double>("pad_right_dead_zone"));
+#endif
   }
 
   void PrepareLanguage() {

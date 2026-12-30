@@ -4,6 +4,7 @@
 #include "gow2_touch_controls.h"
 #include "gow2_touch_model.h"
 #include "gow2_host_ui.h"
+#include "gow2_mouse_aim.h"
 #include "gow2_options_overlay.h"
 
 #include <algorithm>
@@ -59,6 +60,8 @@ REXCVAR_DEFINE_DOUBLE(gow2_touch_opacity, 0.5, "input", "Opacity of the on-scree
 REXCVAR_DEFINE_DOUBLE(gow2_touch_look_gain, 1.0, "input",
                       "Camera speed for a drag on the right side of the screen")
     .range(0.1, 5.0);
+REXCVAR_DEFINE_BOOL(gow2_touch_direct_look, true, "input",
+                    "A drag turns the camera by an angle, like a mouse; off moves the right stick instead");
 REXCVAR_DEFINE_BOOL(gow2_touch_aim_toggle, false, "input",
                     "The touch aim button (LT) toggles instead of being held");
 REXCVAR_DEFINE_DOUBLE(gow2_touch_scale, 1.0, "input", "Size of the on-screen touch controls")
@@ -101,11 +104,15 @@ int64_t NowMs() {
 #endif
 }
 
+std::atomic<bool> g_own_dead_zone{false};
+
 touch::Settings SettingsFromCvars() {
   touch::Settings settings;
   settings.scale = static_cast<float>(REXCVAR_GET(gow2_touch_scale));
   settings.look_gain = static_cast<float>(REXCVAR_GET(gow2_touch_look_gain));
   settings.aim_toggle = REXCVAR_GET(gow2_touch_aim_toggle);
+  settings.direct_look = REXCVAR_GET(gow2_touch_direct_look) && ProcessInputHooksInstalled();
+  settings.game_dead_zone = !g_own_dead_zone.load(std::memory_order_relaxed);
   return settings;
 }
 
@@ -281,6 +288,11 @@ class TouchControls {
     model_.Acknowledge(kKeystrokeConsumer, PadFromKeystrokeBits(keystroke_bits_), now);
     if (changed) LogKeystroke(*out, now);
     return changed;
+  }
+
+  touch::LookAngles TakeLook(int64_t now) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return model_.TakeLook(now);
   }
 
   bool TakeSettingsRequest() {
@@ -789,6 +801,13 @@ std::weak_ptr<TouchControls> g_touch_controls;
 
 void ApplyTouchLayout(const std::string& text) {
   if (auto touch = g_touch_controls.lock()) touch->SetLayout(touch::ParseLayout(text));
+}
+
+void SetTouchDeadZone(bool needed) { g_own_dead_zone.store(needed, std::memory_order_relaxed); }
+
+touch::LookAngles TakeTouchLook() {
+  auto touch = g_touch_controls.lock();
+  return touch ? touch->TakeLook(NowMs()) : touch::LookAngles{};
 }
 
 void DrawTouchButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha) {

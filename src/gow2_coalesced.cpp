@@ -435,6 +435,13 @@ void AddMouseLook(std::vector<Edit>* e) {
                   "DeadZone=0.3|DeadZone=0.0", look});
 }
 
+// Both sticks, looking and walking. Same length, so the bundle does not grow.
+void AddNoStickDeadZone(std::vector<Edit>* e) {
+  for (const char* axis : {"GBA_LookX", "GBA_LookY", "GBA_Strafe", "GBA_Movement"})
+    e->push_back({Edit::kReplaceSub, "Xe-GearInput.ini", "Engine.PlayerInput", "Bindings",
+                  "DeadZone=0.3|DeadZone=0.0", axis});
+}
+
 // Keyboard bindings of the engine itself (SDK-independent): the game's own debug bindings of the
 // keys in use go (an F that freezes rendering, a P that stops physics), then each key gets the
 // command of the pad button it stands for. The retail editor and debug-camera bindings go too:
@@ -592,6 +599,14 @@ CoalescedResult PrepareCoalescedOverrides(const std::filesystem::path& game_root
       groups += "mouse-look ";
     }
   }
+  if (options.plain_mouse_axes && !(options.mouse_look && options.native_mouse)) {
+    AddNativeMouse(&edits);
+    groups += "mouse-unsmoothed ";
+  }
+  if (options.no_stick_dead_zone) {
+    AddNoStickDeadZone(&edits);
+    groups += "own-dead-zone ";
+  }
   if (!options.native_bindings.empty()) {
     AddNativeKeys(&edits, options);
     groups += "native-keys ";
@@ -726,6 +741,7 @@ CoalescedResult PrepareCoalescedOverrides(const std::filesystem::path& game_root
                    [](unsigned char c) { return char(std::tolower(c)); });
     if (FileSha1(dst, &entry.sha1)) res.hashes.push_back(std::move(entry));
   }
+  res.no_stick_dead_zone = options.no_stick_dead_zone && files_done > 0;
   if (options.mouse_look && !options.native_mouse && files_done > 0) {
     // The mouse is fed to the game as the right stick; physical pads keep the 30% dead zone the
     // bundle no longer applies, through the runtime. Only when the bundle edit is really in use,
@@ -845,6 +861,10 @@ CoalescedOptions CoalescedOptionsFromCvars() {
   CoalescedOptions o;
   o.mouse_look = rex::cvar::Query<bool>("mnk_mouse");
   o.native_mouse = NativeMouseAimWanted();
+#if defined(__ANDROID__)
+  o.plain_mouse_axes = true;
+  o.no_stick_dead_zone = true;
+#endif
   if (rex::cvar::Query<bool>("gow2_native_keys") && o.native_mouse) {
     o.native_bindings = NativeKeyBindings([](const char* name) { return rex::cvar::Query<std::string>(name); });
     o.swap_mouse_buttons = keynames::MouseButtonsFollowTriggers(

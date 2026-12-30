@@ -235,7 +235,9 @@ inventory, every preset value, scope of verification, and the bundle size rule.
 | Aim assist with the mouse | `gow2_mouse_aim_assist` | on, off | now | all |
 | Button prompts | `gow2_prompts` | automatic (last device used), keyboard, controller (Xbox buttons), playstation (Windows) | restart | all |
 | Keycap pictures | `gow2_keycaps` | on, off | restart | Windows |
-| Controller look dead zone | `pad_right_stick_deadzone` | 0 ... 0.9 | now | all |
+| Controller look dead zone | `pad_right_stick_deadzone` | 0 ... 0.9 | now | PC |
+| Left stick dead zone | `pad_left_dead_zone` | 0 ... 0.9 (0.15), replaces the game's own 0.3 | now | Android |
+| Right stick dead zone | `pad_right_dead_zone` | 0 ... 0.9 (0.15), replaces the game's own 0.3 | now | Android |
 | Key bindings | opens the page below | | now | all |
 | Controller layout | info | in the game's own Options | now | all |
 

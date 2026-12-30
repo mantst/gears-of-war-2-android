@@ -17,6 +17,8 @@ namespace rex::glue {
 
 bool NativeMouseAimWanted();
 bool NativeMouseAimInstalled();
+// Whether look axes can be given to the game at all (gyro, touch).
+bool ProcessInputHooksInstalled();
 void DiscardNativeMouseInput();
 void PrepareNativeMouseAim();
 void InstallNativeMouseAim(rex::ui::Window* window);

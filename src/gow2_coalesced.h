@@ -31,6 +31,10 @@ namespace rex::glue {
 struct CoalescedOptions {
   bool mouse_look = false;
   bool native_mouse = false;
+  // Gyro and touch turn the camera through the mouse axes: the game must not smooth those.
+  bool plain_mouse_axes = false;
+  // The game ignores the first 30 % of both sticks. Off, so that the runtime's dead zones are the whole one.
+  bool no_stick_dead_zone = false;
   bool pc_options_entry = false;
   // Keyboard bindings of the engine (cvar gow2_native_keys); empty leaves the game's bindings alone.
   std::vector<NativeBinding> native_bindings;
@@ -51,6 +55,7 @@ struct CoalescedOptions {
 struct CoalescedResult {
   std::string overrides;  // value for GOW2_VFS_OVERRIDES, empty when nothing was prepared
   std::string summary;    // one log line
+  bool no_stick_dead_zone = false;  // the option above is really in use
   // The served copies' names and SHA-1, for the game's hash table (gow2_sha_table.h). Computed
   // here, before the runtime exists, because hashing later stalls the boot.
   std::vector<HashSecEntry> hashes;

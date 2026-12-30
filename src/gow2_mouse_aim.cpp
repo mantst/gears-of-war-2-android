@@ -7,6 +7,10 @@
 #include "gow2_mouse_aim.h"
 #include "gow2_gyro.h"
 #include "gow2_host_ui.h"
+#if defined(__ANDROID__)
+#include "gow2_touch_controls.h"
+#include "gow2_touch_model.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -274,6 +278,11 @@ void ProcessInputHook(PPCContext& ctx, uint8_t* base) {
   const gyro::LookAxes gyro_axes = TakeGyroLookAxes(delta_time, base);
   axes.x += gyro_axes.x;
   axes.y += gyro_axes.y;
+#if defined(__ANDROID__)
+  const touch::LookAngles touch_look = TakeTouchLook();
+  axes.x += touch_look.right * gyro::kCountsPerRadian;
+  axes.y += touch_look.up * gyro::kCountsPerRadian;
+#endif
   AxisSent sent;
   if (!HostUiOpen() && viewport != 0 && (axes.x != 0 || axes.y != 0))
     sent = InjectMouseLook(ctx, base, viewport, axes, delta_time);
@@ -333,6 +342,8 @@ bool NativeMouseAimInstalled() {
   return g_hooks_installed.load(std::memory_order_acquire) &&
          g_mouse_look.load(std::memory_order_acquire);
 }
+
+bool ProcessInputHooksInstalled() { return g_hooks_installed.load(std::memory_order_acquire); }
 
 void DiscardNativeMouseInput() {
   DrainMouseBank();

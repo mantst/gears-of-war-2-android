@@ -50,7 +50,7 @@ constexpr Id kGyro[] = {"gow2_gyro_sensitivity", "gow2_gyro_invert_x", "gow2_gyr
 constexpr Id kFirst[] = {
     "phone_resolution", "phone_framerate", "phone_aspect", "gow2_fov", "gow2_show_fps", "gow2_menu_scale",
     "gow2_gfx_preset", "swap_post_effect", "present_effect_android", "present_sgsr_sharpness", "present_fsr_sharpen",
-    "pad_buttons", "pad_right_stick_deadzone", "gow2_prompts", "gow2_gyro"};
+    "pad_buttons", "pad_left_dead_zone", "pad_right_dead_zone", "gow2_prompts", "gow2_gyro"};
 
 bool Contains(std::span<const Id> ids, Id id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); }
 

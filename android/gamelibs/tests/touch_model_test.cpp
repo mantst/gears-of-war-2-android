@@ -76,7 +76,7 @@ int16_t ExpectedLook(float speed) {
 float OutputAngleDeg(float in_deg) {
   float x = 0.0f;
   float y = 0.0f;
-  ShapeLook(0.5f * std::cos(in_deg / kDegPerRad), 0.5f * std::sin(in_deg / kDegPerRad), &x, &y);
+  ShapeLook(0.5f * std::cos(in_deg / kDegPerRad), 0.5f * std::sin(in_deg / kDegPerRad), 0.30f, &x, &y);
   return std::atan2(y, x) * kDegPerRad;
 }
 
@@ -280,7 +280,7 @@ void TestShapeKeepsDirection() {
 void TestShapeSnapsNearAxis() {
   float x = 0.0f;
   float y = 0.0f;
-  ShapeLook(0.5f * std::cos(5.0f / kDegPerRad), 0.5f * std::sin(5.0f / kDegPerRad), &x, &y);
+  ShapeLook(0.5f * std::cos(5.0f / kDegPerRad), 0.5f * std::sin(5.0f / kDegPerRad), 0.30f, &x, &y);
   CHECK("shape_snaps_near_axis", y == 0.0f && x > 0.0f, "5 degrees is horizontal");
 }
 
@@ -298,9 +298,9 @@ void TestShapeIsSmooth() {
 void TestShapeMinimum() {
   float x = 1.0f;
   float y = 1.0f;
-  ShapeLook(0.019f, 0.0f, &x, &y);
+  ShapeLook(0.019f, 0.0f, 0.30f, &x, &y);
   CHECK("shape_below_noise", x == 0.0f && y == 0.0f, "noise is 0");
-  ShapeLook(0.02f, 0.0f, &x, &y);
+  ShapeLook(0.02f, 0.0f, 0.30f, &x, &y);
   CHECK("shape_minimum", std::abs(x - (0.30f + 0.70f * std::sqrt(0.02f))) <= 0.005f,
         "smallest deflection " + std::to_string(x));
 }

@@ -105,12 +105,23 @@ std::string FormatLayout(const Layout& layout);
 Layout ParseLayout(std::string_view text);
 
 // Turns a look speed (viewport heights per second, y up) into right-stick deflection.
-void ShapeLook(float raw_x, float raw_y, float* out_x, float* out_y);
+void ShapeLook(float raw_x, float raw_y, float dead_zone, float* out_x, float* out_y);
 
 struct Settings {
   float scale = 1.0f;
   float look_gain = 1.0f;
   bool aim_toggle = false;
+  // Drags turn the camera by an angle instead of moving the right stick. A stick has a top speed that an
+  // ordinary drag already reaches, so with it a higher look_gain changed nothing.
+  bool direct_look = false;
+  // The game ignores the start of the stick's way (30 %); without that the model does.
+  bool game_dead_zone = true;
+};
+
+// Radians.
+struct LookAngles {
+  float right = 0;
+  float up = 0;
 };
 
 struct ControlView {
@@ -180,6 +191,11 @@ class TouchModel {
   void PointerUp(uint32_t pointer, int64_t now_ms);
   void ReleaseAll();
   void DropPendingInput();
+
+  // How far the camera should turn for the drags since the last call: x to the right, y up. Only with
+  // Settings::direct_look; the right stick then stays still. Drags the game did not ask for in time (a
+  // loading screen) are dropped.
+  LookAngles TakeLook(int64_t now_ms);
 
   PadState Sample(ConsumerId consumer, int64_t now_ms) const;
   void Acknowledge(ConsumerId consumer, const PadState& reported, int64_t now_ms);
@@ -273,6 +289,9 @@ class TouchModel {
   bool look_active_ = false;
   std::vector<LookTravel> look_travel_;
   uint64_t last_look_seq_ = 0;
+  float direct_x_ = 0;  // pixels
+  float direct_y_ = 0;
+  int64_t last_direct_ms_ = kNeverMs;
 };
 
 }  // namespace rex::glue::touch

@@ -26,8 +26,10 @@ constexpr int64_t kForgetConsumerMs = 10000;
 // Polls closer than this are one frame reading the pad twice: they get the same look value.
 constexpr int64_t kMinLookIntervalMs = 16;
 constexpr int64_t kMaxLookIntervalMs = 1500;
+// Direct look: a drag over the height of the screen, at look_gain 1.
+constexpr float kLookRadiansPerHeight = 100.0f * 3.14159265f / 180.0f;
 constexpr float kLookFullSpeed = 1.0f;
-constexpr float kLookDeadZone = 0.30f;
+constexpr float kGameDeadZone = 0.30f;
 constexpr float kLookNoise = 0.02f;
 constexpr float kLookSnapStartDeg = 8.0f;
 constexpr float kLookSnapEndDeg = 16.0f;
@@ -179,10 +181,10 @@ float SnapAngleToAxis(float d) {
   return d;
 }
 
-float ShapeLookMagnitude(float magnitude) {
+float ShapeLookMagnitude(float magnitude, float dead_zone) {
   // The game's look response past its dead zone is convex; the square root keeps slow drags from
   // vanishing in it.
-  return kLookDeadZone + (1.0f - kLookDeadZone) * std::sqrt(std::min(magnitude, 1.0f));
+  return dead_zone + (1.0f - dead_zone) * std::sqrt(std::min(magnitude, 1.0f));
 }
 
 float SignOf(float value) {
@@ -364,14 +366,14 @@ std::vector<ControlView> LayoutEditor::Controls() const {
   return views;
 }
 
-void ShapeLook(float raw_x, float raw_y, float* out_x, float* out_y) {
+void ShapeLook(float raw_x, float raw_y, float dead_zone, float* out_x, float* out_y) {
   const float magnitude = std::hypot(raw_x, raw_y);
   if (magnitude < kLookNoise) {
     *out_x = 0.0f;
     *out_y = 0.0f;
     return;
   }
-  const float shaped = ShapeLookMagnitude(magnitude);
+  const float shaped = ShapeLookMagnitude(magnitude, dead_zone);
   const float angle = std::atan2(std::abs(raw_y), std::abs(raw_x)) * kDegPerRad;
   const float to_axis = std::min(angle, kRightAngleDeg - angle);
   const float snapped = SnapAngleToAxis(to_axis);
@@ -502,9 +504,27 @@ void TouchModel::MoveDraggableButton(TrackedPointer& ptr, float x, float y, int6
 }
 
 void TouchModel::AddLookTravel(float dx, float dy, int64_t now_ms) {
+  if (settings_.direct_look) {
+    direct_x_ += dx;
+    direct_y_ += dy;
+    return;
+  }
   look_travel_.push_back(LookTravel{++last_look_seq_, now_ms, dx, dy});
   const int64_t oldest = now_ms - kMaxLookIntervalMs;
   std::erase_if(look_travel_, [oldest](const LookTravel& step) { return step.ms < oldest; });
+}
+
+LookAngles TouchModel::TakeLook(int64_t now_ms) {
+  LookAngles look;
+  const bool in_time = now_ms - last_direct_ms_ <= kMaxLookIntervalMs;
+  last_direct_ms_ = now_ms;
+  if (settings_.direct_look && in_time && height_ > 0.0f) {
+    const float scale = settings_.look_gain * kLookRadiansPerHeight / height_;
+    look = {.right = direct_x_ * scale, .up = -direct_y_ * scale};
+  }
+  direct_x_ = 0.0f;
+  direct_y_ = 0.0f;
+  return look;
 }
 
 void TouchModel::PointerUp(uint32_t pointer, int64_t now_ms) {
@@ -539,6 +559,8 @@ void TouchModel::ReleaseAll() {
   stick_curr_y_ = 0.0f;
   look_active_ = false;
   look_travel_.clear();
+  direct_x_ = 0.0f;
+  direct_y_ = 0.0f;
 }
 
 void TouchModel::DropPendingInput() {
@@ -547,6 +569,8 @@ void TouchModel::DropPendingInput() {
     consumer.rearm = 0;
   }
   look_travel_.clear();
+  direct_x_ = 0.0f;
+  direct_y_ = 0.0f;
 }
 
 const TouchModel::ConsumerState* TouchModel::FindConsumer(ConsumerId id) const {
@@ -616,6 +640,12 @@ void TouchModel::LeftStick(PadState& state) const {
     dx /= len;
     dy /= len;
   }
+  if (!settings_.game_dead_zone) {
+    const float way = std::min(len, 1.0f);
+    const float scale = way > kGameDeadZone ? (way - kGameDeadZone) / (1.0f - kGameDeadZone) / way : 0.0f;
+    dx *= scale;
+    dy *= scale;
+  }
   state.thumb_lx = QuantizeAxis(dx);
   state.thumb_ly = QuantizeAxis(-dy);
 }
@@ -624,6 +654,11 @@ void TouchModel::LeftStick(PadState& state) const {
 // poll of a steady drag turns the camera however long the game's frames take.
 void TouchModel::LookStick(const ConsumerState& consumer, int64_t now_ms, int16_t* rx,
                            int16_t* ry) const {
+  if (settings_.direct_look) {
+    *rx = 0;
+    *ry = 0;
+    return;
+  }
   if (now_ms - consumer.last_look_poll_ms < kMinLookIntervalMs) {
     *rx = consumer.last_look_rx;
     *ry = consumer.last_look_ry;
@@ -642,7 +677,7 @@ void TouchModel::LookStick(const ConsumerState& consumer, int64_t now_ms, int16_
   const float scale = settings_.look_gain / (height_ * seconds * kLookFullSpeed);
   float shaped_x = 0.0f;
   float shaped_y = 0.0f;
-  ShapeLook(travel_x * scale, -travel_y * scale, &shaped_x, &shaped_y);
+  ShapeLook(travel_x * scale, -travel_y * scale, settings_.game_dead_zone ? kGameDeadZone : 0.0f, &shaped_x, &shaped_y);
   *rx = QuantizeAxis(shaped_x);
   *ry = QuantizeAxis(shaped_y);
 }

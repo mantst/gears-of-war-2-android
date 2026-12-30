@@ -16,7 +16,7 @@ The fork's changes were written with Claude Code and tested on the phone by its 
 
 ---
 
-*The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.2 is based; settings that differ on Android are listed in the page above.*
+*The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.3 is based; settings that differ on Android are listed in the page above.*
 
 # Gears of War 2 — native PC port (unofficial)
 
