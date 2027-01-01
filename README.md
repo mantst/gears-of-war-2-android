@@ -2,6 +2,8 @@
 
 A fork of [santiquiroz/gears-of-war-2-pc-port](https://github.com/santiquiroz/gears-of-war-2-pc-port), which did the hard part: the native port itself. This fork makes its Android version playable on the **Snapdragon 870 (Adreno 650)**: fixes for crashes, flicker and stutter, a menu made for phones, and settings that hold 720p at 30 fps on a POCO F3.
 
+**[Download the latest version (APK)](https://github.com/mantst/gears-of-war-2-android/releases/latest)** · [All releases](https://github.com/mantst/gears-of-war-2-android/releases)
+
 **[Watch it run on a POCO F3 (YouTube, 5 minutes)](https://youtu.be/kxkJzu0DxOM)**
 
 - **You need your own copy of the game.** No game files are included, here or in the releases.
