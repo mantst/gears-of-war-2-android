@@ -37,7 +37,9 @@ public class LaunchSettingsTest {
                 "--vulkan_sparse_shared_memory=false",
                 "--resolution_scale=1",
                 "--present_effect=bilinear",
-                "--gow2_gfx_light_environment_shadows=off"
+                "--gow2_gfx_light_environment_shadows=off",
+                "--vulkan_shader_storage_skip=true",
+                "--store_shaders=false"
         }, SafeLaunch.buildArguments("/data/game", true));
         assertEquals(SAVED, LaunchSettings.save(file, SAVED, SAVED, false));
         assertArrayEquals(new String[] {"--game_data_root=/data/game"},

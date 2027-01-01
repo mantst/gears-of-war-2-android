@@ -33,7 +33,7 @@ struct Context {
 };
 
 enum class Command : uint8_t { kUp, kDown, kLeft, kRight, kAccept, kBack, kTabPrev, kTabNext, kResetRow, kSave, kQuit };
-enum class Prompt : uint8_t { kNone, kUnsaved, kQuit, kRestart };
+enum class Prompt : uint8_t { kNone, kUnsaved, kQuit, kRestart, kReset, kDeleteShaders };
 
 struct State {
   int tab = 0;

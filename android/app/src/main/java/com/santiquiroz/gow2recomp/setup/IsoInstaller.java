@@ -40,35 +40,44 @@ public final class IsoInstaller {
     static void extract(XdvdfsImage image, File gameDir, File stagingDir, ProgressListener listener,
             AtomicBoolean cancelled) throws IOException, GameSetupException {
         List<XdvdfsImage.Entry> files = image.listFiles();
-        requireMainExecutableAtRoot(files);
+        requireValidGameFolder(files);
         long total = 0L;
         for (XdvdfsImage.Entry file : files) {
             total += file.size;
         }
-        GameInstaller.requireFreeSpace(total, stagingDir);
         try {
             GameInstaller.prepareStagingDir(stagingDir);
+            GameInstaller.requireFreeSpace(total, stagingDir);
             long[] progress = {0L, 0L};
             for (XdvdfsImage.Entry file : files) {
                 extractOne(image.source(), file, stagingDir, total, progress, listener, cancelled);
             }
             GameInstaller.replaceGameFolder(gameDir, stagingDir);
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | GameSetupException | RuntimeException e) {
             GameInstaller.deleteQuietly(stagingDir);
             throw e;
         }
     }
 
-    private static void requireMainExecutableAtRoot(List<XdvdfsImage.Entry> files) throws GameSetupException {
+    private static void requireValidGameFolder(List<XdvdfsImage.Entry> files) throws GameSetupException {
         List<String> rootNames = new ArrayList<>();
-        for (XdvdfsImage.Entry file : files) {
-            if (!file.relativePath.contains("/")) {
-                rootNames.add(file.relativePath);
+        String[] paths = new String[files.size()];
+        long[] sizes = new long[files.size()];
+        for (int i = 0; i < files.size(); i++) {
+            XdvdfsImage.Entry file = files.get(i);
+            paths[i] = file.relativePath;
+            sizes[i] = file.size;
+            if (!paths[i].contains("/")) {
+                rootNames.add(paths[i]);
             }
         }
         if (!GameFolder.containsMainExecutable(rootNames.toArray(new String[0]))) {
             throw new GameSetupException("default.xex was not found in the disc image."
                     + " Choose the .iso of your own Gears of War 2 disc.");
+        }
+        if (!GameFolder.containsGameData(paths, sizes)) {
+            throw new GameSetupException("The GearGame data folder is missing or empty in the"
+                    + " disc image. Choose the .iso of your own Gears of War 2 disc.");
         }
     }
 

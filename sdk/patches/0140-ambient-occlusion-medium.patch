@@ -1,0 +1,259 @@
+--- a/src/graphics/vulkan/host_ao_vulkan.inc
++++ b/src/graphics/vulkan/host_ao_vulkan.inc
+@@ -31,6 +31,8 @@
+   VkSampler sampler = VK_NULL_HANDLE;
+   host_ao::Constants constants = {};
+   bool tried = false, usable = false;
++  bool medium = false;
++  uint64_t produced_frame = 0, produced_camera = 0;
+   bool ready = false;  // the picture of the scene being drawn is worked out
+   // Depth copies for which the picture is still worked out; the game's last draw of the effect renews it.
+   uint32_t wanted = 0;
+@@ -93,6 +95,14 @@
+   HostAo& ao = g_host_ao;
+   if (ao.tried) return ao.usable;
+   ao.tried = true;
++#if REX_PLATFORM_ANDROID
++  ao.medium = rex::cvar::GetFlagByName("gow2_gfx_ambient_occlusion") == "medium";
++#endif
++  auto variant = [&](const char* shader) {
++    std::string src(shader);
++    src.insert(src.find('\n') + 1, "#define GOW2_MEDIUM\n");
++    return src;
++  };
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+@@ -134,14 +144,19 @@
+       return failed("no pipeline layout");
+     }
+     if (step == HostAo::kApplyStep) break;
+-    if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, sources[step], spirv, error)) return failed(error);
++    if (ao.medium && step != HostAo::kDepthStep) {
++      if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, variant(sources[step]), spirv, error)) return failed(error);
++    } else if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, sources[step], spirv, error)) return failed(error);
+     ao.compute[step] =
+         ui::vulkan::util::CreateComputePipeline(vulkan_device, ao.layouts[step], spirv.data(), spirv.size() * 4);
+     if (ao.compute[step] == VK_NULL_HANDLE) return failed("no compute pipeline");
+   }
+   if (!CompileGlslToSpirv(VK_SHADER_STAGE_VERTEX_BIT, host_ao_shaders::kApplyVertex, spirv, error)) return failed(error);
+   ao.apply_vertex = ui::vulkan::util::CreateShaderModule(vulkan_device, spirv.data(), spirv.size() * 4);
+-  if (!CompileGlslToSpirv(VK_SHADER_STAGE_FRAGMENT_BIT, host_ao_shaders::kApplyFragment, spirv, error)) {
++  if (ao.medium) {
++    if (!CompileGlslToSpirv(VK_SHADER_STAGE_FRAGMENT_BIT, variant(host_ao_shaders::kApplyFragment), spirv, error))
++      return failed(error);
++  } else if (!CompileGlslToSpirv(VK_SHADER_STAGE_FRAGMENT_BIT, host_ao_shaders::kApplyFragment, spirv, error)) {
+     return failed(error);
+   }
+   ao.apply_fragment = ui::vulkan::util::CreateShaderModule(vulkan_device, spirv.data(), spirv.size() * 4);
+@@ -165,9 +180,22 @@
+     REXGPU_WARN("HOSTAO off: {}", what);
+     return false;
+   };
++  if (ao.medium) {
++    // Limit live generations, not lifetime size changes. Reuse completed sets.
++    for (auto it = ao.old.begin(); it != ao.old.end();) {
++      if (it->last_submission > GetCompletedSubmission()) { ++it; continue; }
++      if (it->sizes.width == width && it->sizes.height == height && it->pitch == pitch) {
++        std::swap(ao.now, *it);
++        return true;
++      }
++      DestroyHostAoPictures(dfn, device, *it);
++      it = ao.old.erase(it);
++    }
++    if (ao.old.size() >= 3) return false;
++  }
+   if (ao.now.pool != VK_NULL_HANDLE) ao.old.push_back(ao.now);
+   ao.now = {};
+-  if (++ao.resizes > 64) return failed("the view keeps changing its size");
++  if (!ao.medium && ++ao.resizes > 64) return failed("the view keeps changing its size");
+   ao.now.sizes = host_ao::GetSizes(width, height);
+   ao.now.pitch = pitch;
+   for (uint32_t i = 0; i < HostAo::kImages; ++i) {
+@@ -176,7 +204,9 @@
+     VkImageCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+     info.imageType = VK_IMAGE_TYPE_2D;
+     info.format = i <= HostAo::kHalfDepth ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+-    info.extent = {full ? width : ao.now.sizes.half_width, full ? height : ao.now.sizes.half_height, 1};
++    if (ao.medium && i >= HostAo::kRaw)
++      info.extent = {(width + 3u) / 4u, (height + 3u) / 4u, 1};
++    else info.extent = {full ? width : ao.now.sizes.half_width, full ? height : ao.now.sizes.half_height, 1};
+     info.mipLevels = info.arrayLayers = 1;
+     info.samples = VK_SAMPLE_COUNT_1_BIT;
+     info.tiling = VK_IMAGE_TILING_OPTIMAL;
+@@ -264,7 +294,7 @@
+     return;
+   }
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+-  while (!ao.old.empty() && ao.old.front().last_submission <= GetCompletedSubmission()) {
++  while (!ao.medium && !ao.old.empty() && ao.old.front().last_submission <= GetCompletedSubmission()) {
+     DestroyHostAoPictures(vulkan_device->functions(), vulkan_device->device(), ao.old.front());
+     ao.old.erase(ao.old.begin());
+   }
+@@ -297,13 +327,19 @@
+   dispatch(HostAo::kDepthStep, width, height);
+   to_read(ao.now.images[HostAo::kFullDepth]);
+   to_read(ao.now.images[HostAo::kHalfDepth]);
+-  dispatch(HostAo::kMainStep, ao.now.sizes.half_width, ao.now.sizes.half_height);
++  const uint32_t across = ao.medium ? (width + 3u) / 4u : ao.now.sizes.half_width;
++  const uint32_t down = ao.medium ? (height + 3u) / 4u : ao.now.sizes.half_height;
++  dispatch(HostAo::kMainStep, across, down);
+   to_read(ao.now.images[HostAo::kRaw]);
+-  dispatch(HostAo::kBlurStep, ao.now.sizes.half_width, ao.now.sizes.half_height);
++  dispatch(HostAo::kBlurStep, across, down);
+   to_read(ao.now.images[HostAo::kFiltered]);
+   // Not later: a barrier would break the scene's pass then.
+   SubmitBarriers(true);
+   ao.now.last_submission = GetCurrentSubmission();
++  if (ao.medium) {
++    ao.produced_frame = frame_current_;
++    ao.produced_camera = camera;
++  }
+   ao.ready = true;
+   if (++ao.computed % 1800 == 1) {
+     REXGPU_INFO("HOSTAO worked out {}, drawn {}, no picture for {}, no camera for {}", ao.computed, ao.applied,
+@@ -322,7 +358,8 @@
+ bool VulkanCommandProcessor::TakeHostAoPicture() {
+   HostAo& ao = g_host_ao;
+   ao.wanted = kHostAoKeepFor;
+-  const bool ready = ao.ready;
++  const bool ready = ao.ready && (!ao.medium ||
++      (ao.produced_frame == frame_current_ && (!g_native_draw_view || g_native_draw_view == ao.produced_camera)));
+   ao.ready = false;
+   ao.no_picture += !ready;
+   return ready;
+--- a/src/graphics/vulkan/host_ao_shaders.h
++++ b/src/graphics/vulkan/host_ao_shaders.h
+@@ -214,13 +214,21 @@
+ 
+ void main() {
+     ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
++#ifdef GOW2_MEDIUM
++    ivec2 extent = ivec2((pc.image.xy + uvec2(3u)) >> 2u);
++#else
+     ivec2 extent = ivec2((pc.image.xy + uvec2(1u)) >> 1u);
++#endif
+ 
+     if (any(greaterThanEqual(dst, extent))) {
+         return;
+     }
+ 
++#ifdef GOW2_MEDIUM
++    ivec2 p = dst * 4;
++#else
+     ivec2 p = dst * 2;
++#endif
+     float q = readDepth(p);
+ 
+     if (!(q > 0.0)) {
+@@ -274,7 +282,11 @@
+     float bias = pc.geometry.z;
+     float angularBias = pc.geometry.w;
+ 
++#ifdef GOW2_MEDIUM
++    const int taps = 8;
++#else
+     int taps = int(pc.filtering.y);
++#endif
+ 
+     mat2 disk = turnedDisk(dst);
+     float sum = 0.0;
+@@ -296,7 +308,11 @@
+             continue;
+         }
+ 
++#ifdef GOW2_MEDIUM
++        float otherQ = texelFetch(halfDepth, dst * 2 + halfOffset, 0).r;
++#else
+         float otherQ = texelFetch(halfDepth, dst + halfOffset, 0).r;
++#endif
+ 
+         if (!(otherQ > 0.0)) {
+             continue;
+@@ -383,7 +399,11 @@
+ 
+ void main() {
+     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++#ifdef GOW2_MEDIUM
++    ivec2 extent = ivec2((pc.image.xy + uvec2(3u)) >> 2u);
++#else
+     ivec2 extent = ivec2((pc.image.xy + uvec2(1u)) >> 1u);
++#endif
+ 
+     if (any(greaterThanEqual(p, extent))) {
+         return;
+@@ -417,7 +437,11 @@
+             vec4 value = texelFetch(rawAO, tap, 0);
+ 
+             mediump float weight =
++#ifdef GOW2_MEDIUM
++                planeWeight(center, value, vec2(offset) * 4.0);
++#else
+                 planeWeight(center, value, vec2(offset) * 2.0);
++#endif
+ 
+             total += value.r * weight;
+             weights += weight;
+@@ -486,6 +510,16 @@
+         return;
+     }
+ 
++#ifdef GOW2_MEDIUM
++    // The four R values are exactly the reconstruction footprint. At
++    // the outer edge the sampler repeats valid texels. Never skip a
++    // nonzero contributor, even on a silhouette.
++    vec2 uv = vec2(p / 4 + ivec2(1)) / vec2(textureSize(filteredAO, 0));
++    if (all(equal(textureGather(filteredAO, uv, 0), vec4(0.0)))) {
++        outColor = vec4(1.0);
++        return;
++    }
++#endif
+     float q = texelFetch(reciprocalDepth, p, 0).r;
+ 
+     if (!(q > 0.0)) {
+@@ -496,11 +530,19 @@
+     float targetQ = q * 256.0;
+ 
+     // AO representatives lie at full-resolution pixels (2x, 2y).
++#ifdef GOW2_MEDIUM
++    vec2 position = vec2(p) * 0.25;
++#else
+     vec2 position = vec2(p) * 0.5;
++#endif
+     ivec2 base = ivec2(floor(position));
+     vec2 fraction = fract(position);
+ 
++#ifdef GOW2_MEDIUM
++    ivec2 extent = ivec2((pc.image.xy + uvec2(3u)) >> 2u);
++#else
+     ivec2 extent = ivec2((pc.image.xy + uvec2(1u)) >> 1u);
++#endif
+ 
+     mediump float total = 0.0;
+     mediump float weights = 0.0;
+@@ -518,7 +560,11 @@
+             vec2 bilinear = mix(
+                 vec2(1.0) - fraction, fraction, vec2(x, y));
+ 
++#ifdef GOW2_MEDIUM
++            vec2 delta = vec2(p - tap * 4);
++#else
+             vec2 delta = vec2(p - tap * 2);
++#endif
+ 
+             mediump float weight =
+                 bilinear.x * bilinear.y *
+--- a/src/graphics/vulkan/depth_probe_vulkan.inc
++++ b/src/graphics/vulkan/depth_probe_vulkan.inc
+@@ -152,6 +152,11 @@
+ }
+ 
+ void VulkanCommandProcessor::RunDepthProbe(uint32_t written_address, uint32_t written_length) {
++  // Invalidate before any rejection of a replacement scene depth copy.
++  if (g_host_ao.medium &&
++      register_file_->Get<reg::RB_COPY_CONTROL>().copy_src_select >= xenos::kMaxColorRenderTargets &&
++      register_file_->Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8)
++    g_host_ao.ready = false;
+   uint32_t view_width, view_height;
+   depth_probe::GetWantedView(view_width, view_height);
+   DepthProbe& probe = g_depth_probe;

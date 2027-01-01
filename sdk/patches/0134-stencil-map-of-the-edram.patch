@@ -1,0 +1,449 @@
+diff --git a/include/rex/graphics/util/stencil_zero_tracker.h b/include/rex/graphics/util/stencil_zero_tracker.h
+index 09a409c..aa7dba7 100644
+--- a/include/rex/graphics/util/stencil_zero_tracker.h
++++ b/include/rex/graphics/util/stencil_zero_tracker.h
+@@ -7,18 +7,21 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <vector>
+ 
+ namespace rex::graphics {
+ 
+-// Knows where the stencil may hold anything but 0, from the draws and clears in the order the game makes them. Draws
+-// that may store more than 0 add the area they can touch, clears to 0 take their area away. Anything uncertain is
+-// taken as not 0, and a surface counts as 0 only after a clear to 0 in the same frame.
++// Knows where the stencil may hold anything but 0, from the draws and clears in the order the game makes them. It is
++// a map of the EDRAM, 2048 tiles of 80x16 samples with one bit per 8x8 samples, so depth buffers beside each other
++// don't disturb each other and buffers that share memory do. Draws that may store more than 0 set the bits they can
++// touch, clears to 0 take away the bits they cover completely, and color drawn to the same memory makes it unknown.
++// Anything uncertain is taken as not 0, and a surface counts as 0 only after a clear to 0 in the same frame.
+ class StencilZeroTracker {
+  public:
+-  // The place of the depth buffer and its layout. The areas of two surfaces can't be compared.
++  // The place of the depth buffer in tiles, its pitch in pixels and 0, 1, 2 for 1x, 2x, 4x MSAA.
+   struct Surface {
+     uint32_t base = 0;
+     uint32_t pitch = 0;
+@@ -32,29 +35,43 @@ class StencilZeroTracker {
+   struct Rect {
+     int32_t left = 0, top = 0, right = 0, bottom = 0;
+     bool Empty() const { return left >= right || top >= bottom; }
+-    bool Overlaps(const Rect& other) const {
+-      return std::max(left, other.left) < std::min(right, other.right) &&
+-             std::max(top, other.top) < std::min(bottom, other.bottom);
++    bool operator==(const Rect& other) const {
++      return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
+     }
+   };
+ 
+-  enum class Answer { kZero, kNotZero, kOtherSurface, kNoClear };
++  enum class Answer { kZero, kNotZero, kColor, kNoClear };
+ 
+-  static constexpr size_t kMaxRects = 32;
++  static constexpr uint32_t kTiles = 2048;
++  static constexpr uint32_t kTileWidth = 80;
++  static constexpr uint32_t kTileHeight = 16;
++  static constexpr uint32_t kBlock = 8;
++  static constexpr uint32_t kBlocksX = kTileWidth / kBlock;
++  static constexpr uint32_t kBlocksY = kTileHeight / kBlock;
+ 
+-  static constexpr Rect kEverywhere{0, 0, 1 << 20, 1 << 20};
++  static constexpr Rect kEverywhere{0, 0, 1 << 16, 1 << 16};
++
++  StencilZeroTracker() { tiles_.fill(kColorBit | kAllBlocks); }
+ 
+   void MayStoreNonZero(const Surface& surface, const Rect& rect) {
+-    if (rect.Empty()) {
++    ForTiles(surface, 1, rect, false, [this](uint32_t tile, uint32_t blocks) {
++      tiles_[tile] |= blocks;
++      return true;
++    });
++  }
++
++  // The halves of a tile are swapped between color and depth, so all of each tile is unknown afterwards.
++  void ColorWritten(const Surface& surface, bool is_64bpp, const Rect& rect) {
++    const ColorArea area{surface, is_64bpp, rect};
++    if (std::find(colors_.begin(), colors_.end(), area) != colors_.end()) {
+       return;
+     }
+-    for (const Area& area : areas_) {
+-      if (area.surface == surface && Contains(area.rect, rect)) {
+-        return;
+-      }
+-    }
+-    areas_.push_back({surface, rect});
+-    LimitAreas();
++    // Most draws go to the same place as the one before them.
++    colors_[color_next_++ % colors_.size()] = area;
++    ForTiles(surface, is_64bpp ? 2 : 1, rect, false, [this](uint32_t tile, uint32_t) {
++      tiles_[tile] = kColorBit | kAllBlocks;
++      return true;
++    });
+   }
+ 
+   // Only for clears that surely set every sample of the area to 0.
+@@ -69,77 +86,109 @@ class StencilZeroTracker {
+     if (std::find(cleared_.begin(), cleared_.end(), surface) == cleared_.end()) {
+       cleared_.push_back(surface);
+     }
+-    std::vector<Area> left_over;
+-    for (const Area& area : areas_) {
+-      if (!(area.surface == surface) || !area.rect.Overlaps(rect)) {
+-        left_over.push_back(area);
+-        continue;
+-      }
+-      const Rect& a = area.rect;
+-      const int32_t top = std::max(a.top, rect.top), bottom = std::min(a.bottom, rect.bottom);
+-      const Rect parts[] = {{a.left, a.top, a.right, top},
+-                            {a.left, bottom, a.right, a.bottom},
+-                            {a.left, top, rect.left, bottom},
+-                            {rect.right, top, a.right, bottom}};
+-      for (const Rect& part : parts) {
+-        if (!part.Empty()) {
+-          left_over.push_back({surface, part});
+-        }
++    colors_.fill({});
++    ForTiles(surface, 1, rect, true, [this](uint32_t tile, uint32_t blocks) {
++      tiles_[tile] &= ~blocks;
++      if (!(tiles_[tile] & kAllBlocks)) {
++        tiles_[tile] = 0;
+       }
+-    }
+-    areas_.swap(left_over);
+-    LimitAreas();
++      return true;
++    });
+   }
+ 
+   Answer Ask(uint64_t frame, const Surface& surface, const Rect& rect) const {
+     if (frame != clear_frame_ || std::find(cleared_.begin(), cleared_.end(), surface) == cleared_.end()) {
+       return Answer::kNoClear;
+     }
+-    for (const Area& area : areas_) {
+-      if (!(area.surface == surface)) {
+-        return Answer::kOtherSurface;
+-      }
+-      if (area.rect.Overlaps(rect)) {
+-        return Answer::kNotZero;
++    Answer answer = Answer::kZero;
++    ForTiles(surface, 1, rect, false, [&](uint32_t tile, uint32_t blocks) {
++      if (tiles_[tile] & blocks) {
++        answer = tiles_[tile] & kColorBit ? Answer::kColor : Answer::kNotZero;
++        return false;
+       }
+-    }
+-    return Answer::kZero;
++      return true;
++    });
++    return answer;
+   }
+ 
+-  size_t area_count() const { return areas_.size(); }
++  // How many tiles of the area may hold more than 0.
++  uint32_t CountNonZeroTiles(const Surface& surface, const Rect& rect) const {
++    uint32_t count = 0;
++    ForTiles(surface, 1, rect, false, [&](uint32_t tile, uint32_t blocks) {
++      count += tiles_[tile] & blocks ? 1 : 0;
++      return true;
++    });
++    return count;
++  }
+ 
+  private:
+-  struct Area {
++  static constexpr uint32_t kAllBlocks = (1u << (kBlocksX * kBlocksY)) - 1;
++  static constexpr uint32_t kColorBit = 1u << 31;
++
++  struct ColorArea {
+     Surface surface;
++    bool is_64bpp = false;
+     Rect rect;
++    bool operator==(const ColorArea& other) const {
++      return surface == other.surface && is_64bpp == other.is_64bpp && rect == other.rect;
++    }
+   };
+ 
+-  static bool Contains(const Rect& outer, const Rect& inner) {
+-    return outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right &&
+-           outer.bottom >= inner.bottom;
+-  }
+-
+-  // Too many to keep apart: one area per surface around all of its areas. Never makes anything 0 that wasn't.
+-  void LimitAreas() {
+-    if (areas_.size() <= kMaxRects) {
++  // Calls visit(tile, its blocks) for the tiles of the area until it returns false. With whole only blocks that are
++  // covered completely, otherwise all that are touched. Past the end the EDRAM starts again at 0.
++  template <typename Visit>
++  static void ForTiles(const Surface& surface, uint32_t tile_words, const Rect& rect, bool whole, Visit visit) {
++    if (rect.Empty() || !surface.pitch) {
++      return;
++    }
++    const uint32_t shift_x = surface.msaa >= 2 ? 1 : 0, shift_y = surface.msaa >= 1 ? 1 : 0;
++    const uint32_t pitch_tiles = ((surface.pitch << shift_x) + kTileWidth - 1) / kTileWidth;
++    const uint32_t row_tiles = pitch_tiles * tile_words;
++    const uint32_t rows = (kTiles + row_tiles - 1) / row_tiles;
++    const auto low = [&](int32_t at, uint32_t shift, uint32_t limit) {
++      const uint32_t sample = uint32_t(std::clamp(at, 0, 1 << 16)) << shift;
++      return std::min((whole ? sample + kBlock - 1 : sample) / kBlock, limit);
++    };
++    const auto high = [&](int32_t at, uint32_t shift, uint32_t limit) {
++      const uint32_t sample = uint32_t(std::clamp(at, 0, 1 << 16)) << shift;
++      return std::min((whole ? sample : sample + kBlock - 1) / kBlock, limit);
++    };
++    const uint32_t x0 = low(rect.left, shift_x, pitch_tiles * kBlocksX);
++    const uint32_t x1 = high(rect.right, shift_x, pitch_tiles * kBlocksX);
++    const uint32_t y0 = low(rect.top, shift_y, UINT32_MAX);
++    // With whole rows once around the EDRAM is enough.
++    const bool whole_rows = !x0 && x1 == pitch_tiles * kBlocksX;
++    const uint32_t y1 = high(rect.bottom, shift_y, whole_rows ? (y0 / kBlocksY + rows + 1) * kBlocksY : UINT32_MAX);
++    if (x0 >= x1 || y0 >= y1) {
+       return;
+     }
+-    std::vector<Area> merged;
+-    for (const Area& area : areas_) {
+-      auto same = std::find_if(merged.begin(), merged.end(),
+-                               [&](const Area& other) { return other.surface == area.surface; });
+-      if (same == merged.end()) {
+-        merged.push_back(area);
+-        continue;
++    for (uint32_t row = y0 / kBlocksY; row * kBlocksY < y1; ++row) {
++      uint32_t row_mask = 0;
++      for (uint32_t y = 0; y < kBlocksY; ++y) {
++        const uint32_t at = row * kBlocksY + y;
++        row_mask |= at >= y0 && at < y1 ? 1u << (y * kBlocksX) : 0;
++      }
++      for (uint32_t column = x0 / kBlocksX; column * kBlocksX < x1; ++column) {
++        const uint32_t first = std::max(x0, column * kBlocksX) - column * kBlocksX;
++        const uint32_t last = std::min(x1, (column + 1) * kBlocksX) - column * kBlocksX;
++        const uint32_t blocks = ((1u << last) - (1u << first)) * row_mask;
++        for (uint32_t word = 0; word < tile_words; ++word) {
++          const uint32_t tile = surface.base + row * row_tiles + column * tile_words + word;
++          // What lies past the end belongs to two places of the surface, so a clear doesn't count there.
++          if (whole && tile >= kTiles) {
++            continue;
++          }
++          if (!visit(tile % kTiles, blocks)) {
++            return;
++          }
++        }
+       }
+-      same->rect = {std::min(same->rect.left, area.rect.left), std::min(same->rect.top, area.rect.top),
+-                    std::max(same->rect.right, area.rect.right),
+-                    std::max(same->rect.bottom, area.rect.bottom)};
+     }
+-    areas_.swap(merged);
+   }
+ 
+-  std::vector<Area> areas_;
++  std::array<uint32_t, kTiles> tiles_;
++  std::array<ColorArea, 4> colors_{};
++  uint32_t color_next_ = 0;
+   std::vector<Surface> cleared_;
+   uint64_t clear_frame_ = 0;
+ };
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index deee26c..463c402 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -211,6 +211,10 @@ REXCVAR_DEFINE_BOOL(vulkan_stencil_zero_areas, REX_PHONE_DEFAULT(true, false), "
+                     "With 16 in vulkan_stencil_light_mode: follow which area of the stencil may hold more than 0 "
+                     "through the draws and clears of each frame, so lights stay without the test when shadows use it")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_INT32(vulkan_stencil_trace, 0, "GPU/Vulkan",
++                     "Each new value logs one frame of what the draws do to the depth buffer and the stencil "
++                     "(STENCILTRACE lines)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ REXCVAR_DEFINE_INT32(vulkan_guest_pass_limit, 0, "GPU/Vulkan",
+                      "End each pass after N guest draws, 0 disables")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -416,7 +420,6 @@ StencilZeroTracker stencil_zero_tracker;
+ struct StencilZeroStats {
+   std::chrono::steady_clock::time_point start{};
+   uint32_t tests_left_out = 0;
+-  uint32_t left_out_beside_shadows = 0;
+   // By StencilZeroTracker::Answer.
+   uint32_t tests_kept[4] = {};
+   uint32_t kept_fails_for_zero = 0;
+@@ -517,19 +520,75 @@ void ReportStencilZero() {
+       return fmt::format("{},{}-{},{}", r.left, r.top, r.right, r.bottom);
+     };
+     REXGPU_INFO(
+-        "STENCILAREAS in 5 s: tests left out {} ({} with shadows elsewhere), kept: not 0 there {}, other surface {}, no "
+-        "clear in the frame {}, fails for 0 {} | writers {} last {} on {}/{}/{} | clears {} last {} on {}/{}/{} | "
+-        "other draws storing 0 {} | last kept {} | areas {}",
+-        stats.tests_left_out, stats.left_out_beside_shadows, stats.tests_kept[1], stats.tests_kept[2],
++        "STENCILAREAS in 5 s: tests left out {}, kept: not 0 there {}, color there {}, no clear in the frame {}, fails "
++        "for 0 {} | writers {} last {} on {}/{}/{} | clears {} last {} on {}/{}/{} | "
++        "other draws storing 0 {} | last kept {}",
++        stats.tests_left_out, stats.tests_kept[1], stats.tests_kept[2],
+         stats.tests_kept[3], stats.kept_fails_for_zero, stats.writers, rect(stats.last_writer),
+         stats.writer_surface.base, stats.writer_surface.pitch, stats.writer_surface.msaa, stats.clears,
+         rect(stats.last_clear), stats.clear_surface.base, stats.clear_surface.pitch, stats.clear_surface.msaa,
+-        stats.other_zero_writers, rect(stats.last_kept), stencil_zero_tracker.area_count());
++        stats.other_zero_writers, rect(stats.last_kept));
+   }
+   stats = {};
+   stats.start = now;
+ }
+ 
++// Color drawn over the memory of a depth buffer changes its stencil as well.
++void NoteColorWritten(const RegisterFile& regs, uint32_t normalized_color_mask, const StencilZeroTracker::Rect& rect) {
++  StencilZeroTracker::Surface surface = GetStencilSurface(regs);
++  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
++    if (!(normalized_color_mask & (0xFu << (i * 4)))) {
++      continue;
++    }
++    const auto color_info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]);
++    surface.base = color_info.color_base;
++    stencil_zero_tracker.ColorWritten(surface, xenos::IsColorRenderTargetFormat64bpp(color_info.color_format), rect);
++  }
++}
++
++// One frame of depth and stencil use for the log, the same thing many times in a row as one line.
++class StencilTrace {
++ public:
++  bool Active(uint64_t frame) {
++    const int32_t wanted = REXCVAR_GET(vulkan_stencil_trace);
++    if (wanted != seen_) {
++      seen_ = wanted;
++      frame_ = wanted ? frame + 1 : 0;
++    }
++    if (!frame_ || frame < frame_) {
++      return false;
++    }
++    if (frame == frame_) {
++      return true;
++    }
++    Flush();
++    frame_ = 0;
++    REXGPU_INFO("STENCILTRACE end");
++    return false;
++  }
++  void Add(std::string line) {
++    if (line != last_) {
++      Flush();
++      last_ = std::move(line);
++    }
++    ++count_;
++  }
++
++ private:
++  void Flush() {
++    if (count_) {
++      REXGPU_INFO("STENCILTRACE x{} {}", count_, last_);
++    }
++    count_ = 0;
++    last_.clear();
++  }
++  int32_t seen_ = 0;
++  uint64_t frame_ = 0;
++  uint32_t count_ = 0;
++  std::string last_;
++};
++StencilTrace stencil_trace;
++
+ // The end timestamp of a compute dispatch between passes. Timestamps are numbered in the order they
+ // are recorded, so its time, with the barriers and copies before it, starts at end_query - 1.
+ struct DispatchTimingRecord {
+@@ -5065,7 +5124,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+           if (nothing_for_long || zero_here) {
+             normalized_depth_control.stencil_enable = 0;
+             ++stencil_zero_stats.tests_left_out;
+-            stencil_zero_stats.left_out_beside_shadows += stencil_zero_tracker.area_count() ? 1 : 0;
+             static bool stencil_skip_logged = false;
+             if (!stencil_skip_logged) {
+               stencil_skip_logged = true;
+@@ -5097,6 +5155,34 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       }
+     }
+   }
++  if (stencil_light_mode & 16) {
++    const uint32_t color_mask =
++        pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets()) : 0;
++    const bool traced = stencil_trace.Active(frame_current_);
++    if (color_mask || traced) {
++      const StencilZeroTracker::Rect scissor = GetStencilScissor(regs);
++      if (traced) {
++        const auto depth_control = draw_util::GetNormalizedDepthControl(regs);
++        const auto front = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK);
++        const auto color_info = regs.Get<reg::RB_COLOR_INFO>();
++        const StencilZeroTracker::Surface surface = GetStencilSurface(regs);
++        stencil_trace.Add(fmt::format(
++            "draw prim {} depth {}/{}/{} z {}{}{} stencil {} func {} ref {:02X} mask {:02X} write {:02X} ops {}{}{} "
++            "back {}{}{}{} test {} | color {:04X} at {} format {} | {},{}-{},{} | tiles not 0 {} | vs {:016X}",
++            uint32_t(prim_type), surface.base, surface.pitch, surface.msaa, uint32_t(depth_control.z_enable),
++            uint32_t(depth_control.z_write_enable), uint32_t(depth_control.zfunc),
++            uint32_t(depth_control.stencil_enable), uint32_t(depth_control.stencilfunc), uint32_t(front.stencilref),
++            uint32_t(front.stencilmask), uint32_t(front.stencilwritemask), uint32_t(depth_control.stencilfail),
++            uint32_t(depth_control.stencilzpass), uint32_t(depth_control.stencilzfail),
++            uint32_t(depth_control.backface_enable), uint32_t(depth_control.stencilfail_bf),
++            uint32_t(depth_control.stencilzpass_bf), uint32_t(depth_control.stencilzfail_bf),
++            normalized_depth_control.stencil_enable ? "kept" : "none", color_mask, uint32_t(color_info.color_base),
++            uint32_t(color_info.color_format), scissor.left, scissor.top, scissor.right, scissor.bottom,
++            stencil_zero_tracker.CountNonZeroTiles(surface, scissor), vertex_shader->ucode_data_hash()));
++      }
++      NoteColorWritten(regs, color_mask, scissor);
++    }
++  }
+ 
+   uint32_t ps_param_gen_pos = UINT32_MAX;
+   uint32_t interpolator_mask =
+@@ -6066,6 +6152,23 @@ bool VulkanCommandProcessor::IssueCopy() {
+     NoteStencilNonZero(frame_current_, "a clear");
+     stencil_zero_tracker.MayStoreNonZero(GetStencilSurface(*register_file_), StencilZeroTracker::kEverywhere);
+   }
++  {
++    const auto copy_control = register_file_->Get<reg::RB_COPY_CONTROL>();
++    const StencilZeroTracker::Rect scissor = GetStencilScissor(*register_file_);
++    const uint32_t source = copy_control.copy_src_select;
++    if (copy_control.color_clear_enable) {
++      NoteColorWritten(*register_file_, 0xFu << (source < xenos::kMaxColorRenderTargets ? source * 4 : 0), scissor);
++    }
++    if (stencil_trace.Active(frame_current_)) {
++      const StencilZeroTracker::Surface surface = GetStencilSurface(*register_file_);
++      stencil_trace.Add(fmt::format("copy source {} color at {} depth {}/{}/{} clears color {} depth {} ({:08X}) | {},{}-{},{}",
++                                    source, uint32_t(register_file_->Get<reg::RB_COLOR_INFO>().color_base),
++                                    surface.base, surface.pitch, surface.msaa,
++                                    uint32_t(copy_control.color_clear_enable), uint32_t(copy_control.depth_clear_enable),
++                                    (*register_file_)[XE_GPU_REG_RB_DEPTH_CLEAR], scissor.left, scissor.top,
++                                    scissor.right, scissor.bottom));
++    }
++  }
+ 
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+diff --git a/src/graphics/vulkan/direct_copy_vulkan.inc b/src/graphics/vulkan/direct_copy_vulkan.inc
+index 5a30b07..32e56a6 100644
+--- a/src/graphics/vulkan/direct_copy_vulkan.inc
++++ b/src/graphics/vulkan/direct_copy_vulkan.inc
+@@ -405,8 +405,24 @@ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& re
+   DirectCopyStats& stats = direct_copy_stats;
+   if (PassTimingWanted()) {
+     ++stats.count[reason];
+-    if (stats.last[reason].empty()) {
+-      stats.last[reason] = DescribeCopy(resolve_info);
++    const bool owners_matter = reason == kOtherFormat || reason == kNotWhole;
++    if (stats.last[reason].empty() || (owners_matter && stats.last[reason].size() < 900)) {
++      std::string line = DescribeCopy(resolve_info);
++      if (owners_matter) {
++        line += " from";
++        for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
++          if (!rectangle.render_target) {
++            continue;
++          }
++          const RenderTargetKey key = static_cast<VulkanRenderTarget*>(rectangle.render_target)->key();
++          line += fmt::format(" [{}{} base {} pitch {} rows {}+{} tiles {}-{}]", key.is_depth ? "d" : "",
++                              uint32_t(key.resource_format), uint32_t(key.base_tiles), uint32_t(key.GetPitchTiles()),
++                              rectangle.row_first, rectangle.rows, rectangle.row_first_start, rectangle.row_last_end);
++        }
++      }
++      if (stats.last[reason].find(line) == std::string::npos) {
++        stats.last[reason] += (stats.last[reason].empty() ? "" : "; ") + line;
++      }
+     }
+     const auto now = std::chrono::steady_clock::now();
+     if (now - stats.start >= std::chrono::seconds(5)) {

@@ -36,6 +36,11 @@ REXCVAR_DEFINE_BOOL(gow2_dof_upscaling_fix, true, "GameFixes",
                     "blur factor (f1=0) in the DoF sampling path, reducing blur "
                     "ghosting at higher internal resolutions.");
 
+static bool AboveNativeResolution() {
+  static const bool above = rex::cvar::Query<int32_t>("resolution_scale") > 1;  // fixed until the next start
+  return above;
+}
+
 extern "C" double Gow2WidescreenHalfFov(double half_fov, int site) {
   return rex::glue::WidescreenHalfFov(half_fov, site);
 }
@@ -47,7 +52,8 @@ extern "C" int Gow2GamePatch(int id) {
     case 3: return REXCVAR_GET(gow2_aniso16);
     case 4: return REXCVAR_GET(gow2_unlock_fps);
     case 5: return REXCVAR_GET(gow2_ao_upscaling_fix);
-    case 6: return REXCVAR_GET(gow2_dof_upscaling_fix);
+    // It leaves half of the glow's blur out, which only makes sense above the game's own resolution.
+    case 6: return REXCVAR_GET(gow2_dof_upscaling_fix) && AboveNativeResolution();
     case 7: return rex::glue::WidescreenBackBufferWidth();  // 0 = the game's own 16:9
     case 8: return rex::glue::WidescreenBackBufferHeight();
     case 9: return rex::glue::WidescreenAspectHeight();

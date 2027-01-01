@@ -2,9 +2,12 @@
 // Copyright (c) 2026, Santiago Quiroz Upegui and the gow2-recomp contributors
 package com.santiquiroz.gow2recomp.update;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -18,6 +21,10 @@ import java.util.Objects;
  */
 public final class UpdateInfo {
     static final String APK_ASSET_SUFFIX = "-android-arm64.apk";
+    private static final String TRUSTED_HOST = "github.com";
+    private static final String TRUSTED_PATH_PREFIX = "/mantst/gears-of-war-2-android/releases/";
+    /** The same project, should its address on GitHub follow the app's name. */
+    private static final String RENAMED_PATH_PREFIX = "/mantst/g2-native/releases/";
 
     private final String tag;
     private final String pageUrl;
@@ -56,6 +63,44 @@ public final class UpdateInfo {
                 && VersionCompare.isNewerThan(tag, currentVersion);
     }
 
+    /** Returns true only for HTTPS release links of this project on github.com. */
+    public static boolean isTrustedUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = new URI(url);
+            if (!"https".equals(uri.getScheme())) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || !TRUSTED_HOST.equalsIgnoreCase(host)) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null) {
+                return false;
+            }
+            int port = uri.getPort();
+            if (port != -1 && port != 443) {
+                return false;
+            }
+            // Check raw path so percent-encoded traversal like %2e is caught before decoding.
+            String path = uri.getRawPath();
+            if (path == null || !(path.startsWith(TRUSTED_PATH_PREFIX)
+                    || path.startsWith(RENAMED_PATH_PREFIX))) {
+                return false;
+            }
+            if (path.contains("..")
+                    || path.toLowerCase(Locale.ROOT).contains("%2e")
+                    || path.indexOf('\\') >= 0) {
+                return false;
+            }
+            return true;
+        } catch (URISyntaxException e) {
+            return false;
+        }
+    }
+
     /**
      * Parses one GitHub release body. Returns null for drafts, prereleases and malformed
      * bodies, so callers keep the last known result silently.
@@ -75,7 +120,7 @@ public final class UpdateInfo {
             }
             String tag = text(release.get("tag_name"));
             String pageUrl = text(release.get("html_url"));
-            if (tag == null || tag.isEmpty() || pageUrl == null || pageUrl.isEmpty()) {
+            if (tag == null || tag.isEmpty() || !isTrustedUrl(pageUrl)) {
                 return null;
             }
             return new UpdateInfo(tag, pageUrl, androidAsset(release.get("assets")));
@@ -95,7 +140,7 @@ public final class UpdateInfo {
             Map<?, ?> asset = (Map<?, ?>) entry;
             String name = text(asset.get("name"));
             String url = text(asset.get("browser_download_url"));
-            if (name != null && name.endsWith(APK_ASSET_SUFFIX) && url != null && !url.isEmpty()) {
+            if (name != null && name.endsWith(APK_ASSET_SUFFIX) && isTrustedUrl(url)) {
                 return url;
             }
         }

@@ -1,4 +1,6 @@
-# Gears of War 2 on Snapdragon phones (unofficial fork)
+# G2 Native
+
+An unofficial Android port for playing your own copy of Gears of War 2 on phones. Not affiliated with or endorsed by Microsoft, Xbox Game Studios, The Coalition or Epic Games; Gears of War is a trademark of Microsoft.
 
 A fork of [santiquiroz/gears-of-war-2-pc-port](https://github.com/santiquiroz/gears-of-war-2-pc-port), which did the hard part: the native port itself. This fork makes its Android version playable on the **Snapdragon 870 (Adreno 650)**: fixes for crashes, flicker and stutter, a menu made for phones, and settings that hold 720p at 30 fps on a POCO F3.
 
@@ -168,12 +170,12 @@ It runs on Vulkan, so the Direct3D 12 features (FSR and DLSS upscaling, frame ge
 
 Requirements: an arm64 phone with Android 10 or newer and Vulkan, and free space for a full copy of the game files.
 
-1. Download `gow2-recomp-<version>-android-arm64.apk` from [this fork's releases](https://github.com/mantst/gears-of-war-2-android/releases/latest) and install it (Android asks you to allow installing apps from your browser or file manager).
+1. Download `g2-native-<version>-android-arm64.apk` from [this fork's releases](https://github.com/mantst/gears-of-war-2-android/releases/latest) and install it (Android asks you to allow installing apps from your browser or file manager).
 2. Copy your extracted game folder, or the `.iso` of your disc, to the phone.
 3. Open the app and tap **Choose game folder** (and pick that folder) or **Choose .iso file** (the app extracts the image itself; plain, XGD2 and XGD3 images work). The app copies the files into its own storage, which needs as much free space as the game takes, because the game cannot read files through the folder picker.
-4. **Free up space: once the game starts, you can delete the game folder or `.iso` you copied to the phone in step 2** (about 6 GB for the folder). The app plays from its own copy. Keep a backup on your PC, and do not delete `Android/data/io.github.mantst.gow2`: that is the app's copy, and uninstalling the app removes it too.
+4. **Free up space: once the game starts, you can delete the game folder or `.iso` you copied to the phone in step 2** (about 6 GB for the folder). The app plays from its own copy. Keep a backup on your PC, and do not delete `Android/data/io.github.mantst.g2native`: that is the app's copy, and uninstalling the app removes it too.
 
-Instead of steps 2-3 you can copy the folder over USB from a PC, so that `default.xex` ends up in `Android/data/io.github.mantst.gow2/files/game/`, then tap **Check again**.
+Instead of steps 2-3 you can copy the folder over USB from a PC, so that `default.xex` ends up in `Android/data/io.github.mantst.g2native/files/game/`, then tap **Check again**.
 
 The settings menu is called Device Options on Android (the gear in the top-right corner). If the game closes unexpectedly, the next launch opens **Launch options** first: a few settings, a **GPU driver** choice (on Adreno, a Turnip .zip made for AdrenoTools in place of the phone's driver), **Safe mode** (no sparse GPU memory, 1x resolution, bilinear filter, the phone's driver), **Reset settings** and **Share last log**. To open it on purpose, long-press the app icon and choose **Launch options**. Status and known limits: [docs/ANDROID.md](docs/ANDROID.md). In Device Options, drag a finger over the list to scroll it (0.3.8). On the Galaxy S25 Ultra (Adreno 830), StevenMXZ's Turnip v27.0.0-R3 ([freedreno_turnip-CI v40](https://github.com/StevenMXZ/freedreno_turnip-CI/releases/tag/v40)) used 13-15 % less GPU time per frame than the phone's driver in our December 2026 test, with no crashes; Banners' A8xx build of 2026-12-07 hung the GPU there. From 0.4.14 the APK includes that build: **Use the included Turnip** in Launch options installs it. Other phones are untested: if a driver misbehaves, Safe mode goes back to the phone's driver.
 
@@ -289,7 +291,7 @@ Versus works over System Link: in Multiplayer set Match Type to System Link, cre
 
 ## Known issues
 
-- **Where to put DLC ([#56](https://github.com/santiquiroz/gears-of-war-2-pc-port/issues/56)).** Put each extracted package folder under `0000000000000000/4D53082D/00000002/` inside the port's [user data folder](docs/SAVES.md#where-the-port-writes). On Windows that defaults to `%LOCALAPPDATA%\GearsOfWar2PC\user`; on Android, `Android/data/io.github.mantst.gow2/files/gow2`. The port looks for folders rather than raw packages. DLC compatibility is unverified, and support for Title Update 6 (*Road to Ruin*) is still tracked in [#13](https://github.com/santiquiroz/gears-of-war-2-pc-port/issues/13).
+- **Where to put DLC ([#56](https://github.com/santiquiroz/gears-of-war-2-pc-port/issues/56)).** Put each extracted package folder under `0000000000000000/4D53082D/00000002/` inside the port's [user data folder](docs/SAVES.md#where-the-port-writes). On Windows that defaults to `%LOCALAPPDATA%\GearsOfWar2PC\user`; on Android, `Android/data/io.github.mantst.g2native/files/gow2`. The port looks for folders rather than raw packages. DLC compatibility is unverified, and support for Title Update 6 (*Road to Ruin*) is still tracked in [#13](https://github.com/santiquiroz/gears-of-war-2-pc-port/issues/13).
 - **"Bad Image ... rexruntime.dll ... 0xc0e90002" on Windows 11.** That is Smart App Control blocking the release's DLLs because they are not code-signed yet; the files are not damaged. Turning Smart App Control off (Windows Security → App & browser control) lets the game start, but Windows cannot turn it back on without a reinstall, so decide with that in mind. Signing the releases is being looked into.
 
 - **Mouse aim changed in 0.1.1.** In 0.1.0 the mouse was turned into a right-stick movement, and the game ignored any stick deflection under 30% (its `DeadZone=0.3` binding). Now the mouse goes through the game's own PC mouse axes (`gow2_mouse_aim`), with no dead zone, while controllers keep the game's own aiming. Keys still pass through an emulated controller. Reports of how it feels are welcome in an issue.

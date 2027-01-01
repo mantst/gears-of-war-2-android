@@ -60,6 +60,50 @@ public class LogExcerptTest {
     }
 
     @Test
+    public void addressesAndPhoneIdentityLinesNeverAppear() {
+        LogExcerpt log = new LogExcerpt();
+        for (String text : new String[] {"got 10.1.2.3", "got 2001:db8::", "got fe80::ab%if0", "got 2001:db8::7: refused",
+                "got 02-00-5E-10-00-01", "got 02:00:5e:10:00:01", "SSID 'Somewhere'", "Wi-Fi state changed",
+                "wlan0 up", "ro.serialno=ABC123", "Serial number: ABC123", "android_id=0123abcd",
+                "User name: Somebody", "nickname Somebody"}) {
+            log.add(AT + "[error] [core] [t1] " + text);
+        }
+        assertEquals("", log.text(25));
+    }
+
+    @Test
+    public void technicalLinesStay() {
+        LogExcerpt log = new LogExcerpt();
+        String[] lines = {"terminate: std::bad_alloc", "rex::ui::Window closed", "Add::Face failed",
+                "the runtime serializes its input system"};
+        for (String text : lines) {
+            log.add(AT + "[info] [core] [t1] " + text);
+        }
+        for (String text : lines) {
+            assertTrue(text, log.text(25).contains(text + "\n"));
+        }
+    }
+
+    @Test
+    public void personalPartsOfALineAreBlanked() {
+        assertEquals("mail <email> now", Redaction.of("mail some.one+x@example.org now"));
+        assertEquals("C:\\Users\\<user>\\game\\a.log", Redaction.of("C:\\Users\\Some Body\\game\\a.log"));
+        assertEquals("open /home/<user>/a: denied", Redaction.of("open /home/somebody/a: denied"));
+        assertEquals("open /storage/emulated/0/<path>: denied",
+                Redaction.of("open /storage/emulated/0/Download/Somebody's files/a.iso: denied"));
+        assertEquals("/storage/<card>/<path>", Redaction.of("/storage/1A2B-3C4D/Somebody/a.iso"));
+        assertEquals("/storage/emulated/0/Android/data/app/files/gow2.toml",
+                Redaction.of("/storage/emulated/0/Android/data/app/files/gow2.toml"));
+        assertEquals("from content://<file>", Redaction.of("from content://docs/Somebody%2Fa.iso"));
+        assertEquals("SDL OnControllerDeviceAdded: \"<name>\", VendorID(0x1)",
+                Redaction.of("SDL OnControllerDeviceAdded: \"Somebody's pad\", VendorID(0x1)"));
+
+        LogExcerpt log = new LogExcerpt();
+        log.add(AT + "[error] [fs] [t1] " + "x".repeat(100) + " some.one@example.org");
+        assertFalse(log.text(25).contains("some.one"));
+    }
+
+    @Test
     public void longLinesAndCodeFencesAreTamed() {
         LogExcerpt log = new LogExcerpt();
         log.add(AT + "[info] [gpu] [t1] ``` " + "x".repeat(500));

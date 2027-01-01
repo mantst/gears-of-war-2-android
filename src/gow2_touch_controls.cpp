@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Santiago Quiroz Upegui and the gow2-recomp contributors
 
 #include "gow2_touch_controls.h"
+#include "gow2_touch_draw.h"
 #include "gow2_touch_model.h"
 #include "gow2_host_ui.h"
 #include "gow2_mouse_aim.h"
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -41,8 +43,11 @@
 #include <rex/ui/windowed_app_context.h>
 
 #if defined(__ANDROID__)
+#include <SDL3/SDL_error.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_haptic.h>
+#include <SDL3/SDL_init.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_touch.h>
@@ -87,6 +92,7 @@ using rex::ui::VirtualKey;
 
 constexpr int64_t kNeverMs = std::numeric_limits<int64_t>::min() / 4;
 constexpr int64_t kNsPerMs = 1000000;
+constexpr int64_t kSettingsButtonMs = 4000;
 constexpr uint8_t kTriggerKeyThreshold = 128;
 constexpr uint8_t kTriggerMax = 255;
 constexpr uint32_t kButtonBits = 0xFFFF;
@@ -214,6 +220,11 @@ bool NextKeystroke(uint32_t current, uint32_t& reported, X_INPUT_KEYSTROKE* out)
 
 class TouchControls {
  public:
+  explicit TouchControls(bool settings_only = false) : settings_only_(settings_only) {}
+
+  // The touch controls are off: a touch only shows the button that opens Device Options.
+  bool settings_only() const { return settings_only_; }
+
   void SetViewport(float width, float height) {
     std::lock_guard<std::mutex> lock(mutex_);
     viewport_ = {width, height};
@@ -236,6 +247,18 @@ class TouchControls {
                     int64_t ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (IgnoreHostUiFinger(action, pointer)) return;
+    if (settings_only_) {
+      if (action != rex::ui::TouchEvent::Action::kDown) return;
+      model_.SetSettings(SettingsFromCvars());
+      for (const touch::ControlView& view : model_.Controls(ms)) {
+        if (view.id != touch::ControlId::kSettings || !OverlayVisible(ms)) continue;
+        // Half as large again as it looks, for a thumb.
+        if (std::hypot(x * viewport_.width - view.x, y * viewport_.height - view.y) <= view.radius * 1.5f)
+          settings_requested_ = true;
+      }
+      last_touch_ms_.store(ms, std::memory_order_relaxed);
+      return;
+    }
     model_.SetSettings(SettingsFromCvars());
     const float px = x * viewport_.width;
     const float py = y * viewport_.height;
@@ -297,7 +320,7 @@ class TouchControls {
 
   bool TakeSettingsRequest() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return model_.TakeSettingsRequest();
+    return model_.TakeSettingsRequest() || std::exchange(settings_requested_, false);
   }
 
   std::vector<touch::ControlView> Controls(int64_t now) const {
@@ -315,14 +338,22 @@ class TouchControls {
     model_.ReleaseAll();
   }
 
-  void NoteGamepadAdded(uint32_t id) {
+  void NoteGamepadAdded(uint32_t id, bool can_rumble = false) {
     std::lock_guard<std::mutex> lock(gamepads_mutex_);
-    gamepads_.insert(id);
+    gamepads_[id] = can_rumble;
   }
 
   void NoteGamepadRemoved(uint32_t id) {
     std::lock_guard<std::mutex> lock(gamepads_mutex_);
     gamepads_.erase(id);
+  }
+
+  bool AnyRumbleGamepadConnected() const {
+    std::lock_guard<std::mutex> lock(gamepads_mutex_);
+    for (const auto& [id, can_rumble] : gamepads_) {
+      if (can_rumble) return true;
+    }
+    return false;
   }
 
   void NoteGamepadInput(int64_t ms) { last_gamepad_input_ms_.store(ms, std::memory_order_relaxed); }
@@ -331,9 +362,14 @@ class TouchControls {
     last_keyboard_mouse_ms_.store(ms, std::memory_order_relaxed);
   }
 
+  bool UsingGamepad() const {
+    return GamepadInUse(last_touch_ms_.load(std::memory_order_relaxed));
+  }
+
   bool OverlayVisible(int64_t now) const {
     if (HostUiOpen()) return false;
     const int64_t touch = last_touch_ms_.load(std::memory_order_relaxed);
+    if (settings_only_) return now - touch < kSettingsButtonMs;
     if (GamepadInUse(touch)) return false;
     return !KeyboardMouseHides(now, touch);
   }
@@ -387,13 +423,15 @@ class TouchControls {
     return static_cast<double>(now - used) < hide_ms;
   }
 
+  const bool settings_only_;
+  bool settings_requested_ = false;
   mutable std::mutex mutex_;
   touch::TouchModel model_;
   TouchViewport viewport_;
   uint32_t keystroke_bits_ = 0;
   std::set<uint32_t> ignored_fingers_;
   mutable std::mutex gamepads_mutex_;
-  std::set<uint32_t> gamepads_;
+  std::map<uint32_t, bool> gamepads_;
   std::atomic<int64_t> last_touch_ms_{kNeverMs};
   std::atomic<int64_t> last_gamepad_input_ms_{kNeverMs};
   std::atomic<int64_t> last_keyboard_mouse_ms_{kNeverMs};
@@ -436,6 +474,8 @@ void FillGamepadCapabilities(X_INPUT_CAPABILITIES* caps) {
   caps->gamepad.thumb_ly = static_cast<int16_t>(0x7FFF);
   caps->gamepad.thumb_rx = static_cast<int16_t>(0x7FFF);
   caps->gamepad.thumb_ry = static_cast<int16_t>(0x7FFF);
+  caps->vibration.left_motor_speed = 0xFFFF;
+  caps->vibration.right_motor_speed = 0xFFFF;
 }
 
 #if defined(__ANDROID__)
@@ -472,12 +512,24 @@ bool IsRealAxisInput(const SDL_GamepadAxisEvent& axis) {
   return std::abs(static_cast<int>(axis.value)) > kRealAxisThreshold;
 }
 
+bool GamepadHasRumble(SDL_JoystickID id) {
+  SDL_Gamepad* pad = SDL_OpenGamepad(id);
+  if (!pad) return false;
+  const SDL_PropertiesID props = SDL_GetGamepadProperties(pad);
+  const bool can = props && SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+  SDL_CloseGamepad(pad);
+  return can;
+}
+
 void NoteGamepadEvent(TouchControls& touch, const SDL_Event& event) {
   switch (event.type) {
-    case SDL_EVENT_GAMEPAD_ADDED:
-      touch.NoteGamepadAdded(event.gdevice.which);
-      REXLOG_INFO("TOUCH controller {} connected", event.gdevice.which);
+    case SDL_EVENT_GAMEPAD_ADDED: {
+      const bool can_rumble = GamepadHasRumble(event.gdevice.which);
+      touch.NoteGamepadAdded(event.gdevice.which, can_rumble);
+      REXLOG_INFO("TOUCH controller {} connected (rumble={})", event.gdevice.which,
+                  can_rumble ? "yes" : "no");
       break;
+    }
     case SDL_EVENT_GAMEPAD_REMOVED:
       touch.NoteGamepadRemoved(event.gdevice.which);
       REXLOG_INFO("TOUCH controller {} removed", event.gdevice.which);
@@ -524,6 +576,92 @@ void NoteMenuButtons(const SDL_Event& event) {
   }
 }
 
+// Phone vibrator via SDL3's Android haptic subsystem (VIBRATOR_SERVICE).
+constexpr Uint32 kPhoneRumbleMs = 1500;
+constexpr int64_t kPhoneRumbleRefreshMs = 1000;
+constexpr int kPhoneRumbleStep = 8;
+
+struct PhoneHaptic {
+  std::mutex mutex;
+  SDL_Haptic* device = nullptr;
+  bool tried_open = false;
+  bool active = false;
+  int last_amp = 0;
+  int64_t last_play_ms = 0;
+};
+
+PhoneHaptic g_phone_haptic;
+
+void OpenPhoneHaptic() {
+  std::lock_guard<std::mutex> lock(g_phone_haptic.mutex);
+  if (g_phone_haptic.tried_open) return;
+  g_phone_haptic.tried_open = true;
+  if (!SDL_InitSubSystem(SDL_INIT_HAPTIC)) {
+    REXLOG_INFO("TOUCH phone vibrator none ({})", SDL_GetError());
+    return;
+  }
+  int count = 0;
+  SDL_HapticID* ids = SDL_GetHaptics(&count);
+  SDL_Haptic* h = (ids && count > 0) ? SDL_OpenHaptic(ids[0]) : nullptr;
+  SDL_free(ids);
+  if (h && !SDL_InitHapticRumble(h)) {
+    SDL_CloseHaptic(h);
+    h = nullptr;
+  }
+  g_phone_haptic.device = h;
+  if (h) {
+    REXLOG_INFO("TOUCH phone vibrator {} opened", SDL_GetHapticName(h));
+  } else {
+    REXLOG_INFO("TOUCH phone vibrator none ({})", SDL_GetError());
+  }
+}
+
+void StopPhoneVibration() {
+  std::lock_guard<std::mutex> lock(g_phone_haptic.mutex);
+  if (!g_phone_haptic.device || !g_phone_haptic.active) return;
+  SDL_StopHapticRumble(g_phone_haptic.device);
+  g_phone_haptic.active = false;
+  g_phone_haptic.last_amp = 0;
+}
+
+void ClosePhoneHaptic() {
+  std::lock_guard<std::mutex> lock(g_phone_haptic.mutex);
+  if (g_phone_haptic.device) {
+    if (g_phone_haptic.active) SDL_StopHapticRumble(g_phone_haptic.device);
+    SDL_CloseHaptic(g_phone_haptic.device);
+    g_phone_haptic.device = nullptr;
+  }
+  g_phone_haptic.active = false;
+  g_phone_haptic.last_amp = 0;
+  g_phone_haptic.tried_open = false;
+}
+
+void SetPhoneVibration(uint16_t left_motor, uint16_t right_motor, int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(g_phone_haptic.mutex);
+  if (!g_phone_haptic.device) return;
+  const float strength = std::clamp(
+      (static_cast<float>(left_motor) * 0.6f + static_cast<float>(right_motor) * 0.4f) / 65535.0f,
+      0.0f, 1.0f);
+  const int amp = static_cast<int>(std::lround(strength * 255.0f));
+  if (amp < 1) {
+    if (g_phone_haptic.active) {
+      SDL_StopHapticRumble(g_phone_haptic.device);
+      g_phone_haptic.active = false;
+      g_phone_haptic.last_amp = 0;
+    }
+    return;
+  }
+  const bool changed = !g_phone_haptic.active ||
+                       std::abs(amp - g_phone_haptic.last_amp) >= kPhoneRumbleStep ||
+                       (now_ms - g_phone_haptic.last_play_ms) >= kPhoneRumbleRefreshMs;
+  if (!changed) return;
+  if (SDL_PlayHapticRumble(g_phone_haptic.device, strength, kPhoneRumbleMs)) {
+    g_phone_haptic.active = true;
+    g_phone_haptic.last_amp = amp;
+    g_phone_haptic.last_play_ms = now_ms;
+  }
+}
+
 // SDL calls watches when an event is pushed: fingers arrive on the activity's thread as they
 // happen, not after the UI thread's next present, which can take a whole slow game frame.
 bool SDLCALL TouchEventWatch(void* userdata, SDL_Event* event) {
@@ -531,6 +669,10 @@ bool SDLCALL TouchEventWatch(void* userdata, SDL_Event* event) {
   auto& touch = *static_cast<TouchControls*>(userdata);
   if (IsFingerEvent(*event)) {
     ForwardFinger(touch, event->tfinger);
+  } else if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+             event->type == SDL_EVENT_DID_ENTER_BACKGROUND ||
+             event->type == SDL_EVENT_WINDOW_MINIMIZED) {
+    StopPhoneVibration();
   } else {
     NoteGamepadEvent(touch, *event);
     NoteMenuButtons(*event);
@@ -541,7 +683,7 @@ bool SDLCALL TouchEventWatch(void* userdata, SDL_Event* event) {
 void NoteConnectedGamepads(TouchControls& touch) {
   int count = 0;
   SDL_JoystickID* ids = SDL_GetGamepads(&count);
-  for (int i = 0; ids && i < count; ++i) touch.NoteGamepadAdded(ids[i]);
+  for (int i = 0; ids && i < count; ++i) touch.NoteGamepadAdded(ids[i], GamepadHasRumble(ids[i]));
   SDL_free(ids);
 }
 #endif
@@ -558,6 +700,7 @@ class TouchInputDriver final : public rex::input::InputDriver,
   X_STATUS Setup() override { return X_STATUS_SUCCESS; }
 
   void EnumerateDevices(std::vector<DeviceInfo>& out) override {
+    if (touch_->settings_only()) return;
     DeviceInfo info;
     info.id = kTouchDevice;
     info.name = "Touch controls";
@@ -568,6 +711,9 @@ class TouchInputDriver final : public rex::input::InputDriver,
 
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override {
     if (id != kTouchDevice) return X_ERROR_DEVICE_NOT_CONNECTED;
+#if defined(__ANDROID__)
+    if (!is_active() || HostUiOpen()) StopPhoneVibration();
+#endif
     // Neutral while one of the runtime's own overlays has the input.
     const touch::PadState pad = touch_->PollState(NowMs(), is_active());
     std::lock_guard<std::mutex> lock(mutex_);
@@ -588,8 +734,18 @@ class TouchInputDriver final : public rex::input::InputDriver,
   }
 
   X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override {
+    if (id != kTouchDevice) return X_ERROR_DEVICE_NOT_CONNECTED;
+#if defined(__ANDROID__)
+    const bool gamepad_rumbles = touch_->UsingGamepad() && touch_->AnyRumbleGamepadConnected();
+    if (!vibration || !is_active() || HostUiOpen() || gamepad_rumbles) {
+      StopPhoneVibration();
+    } else {
+      SetPhoneVibration(vibration->left_motor_speed, vibration->right_motor_speed, NowMs());
+    }
+#else
     (void)vibration;
-    return id == kTouchDevice ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+#endif
+    return X_ERROR_SUCCESS;
   }
 
   X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags, X_INPUT_KEYSTROKE* out) override {
@@ -608,6 +764,7 @@ class TouchInputDriver final : public rex::input::InputDriver,
 #if defined(__ANDROID__)
     SDL_AddEventWatch(&TouchEventWatch, touch_.get());
     NoteConnectedGamepads(*touch_);
+    OpenPhoneHaptic();
 #endif
     REXLOG_INFO("TOUCH driver attached to a {}x{} window", window->GetActualPhysicalWidth(),
                 window->GetActualPhysicalHeight());
@@ -617,7 +774,7 @@ class TouchInputDriver final : public rex::input::InputDriver,
   void OnTouchEvent(rex::ui::TouchEvent& e) override {
     if (e.target()) UpdateViewport(e.target());
     if (HostUiOpen()) return;
-    e.set_handled(true);
+    if (!touch_->settings_only()) e.set_handled(true);
     if (touch_->TakeSettingsRequest()) RequestSettingsToggle();
   }
 
@@ -626,8 +783,18 @@ class TouchInputDriver final : public rex::input::InputDriver,
   void OnMouseMove(rex::ui::MouseEvent&) override { touch_->NoteKeyboardMouseInput(NowMs()); }
 
   void OnClosing(rex::ui::UIEvent&) override { Detach(); }
-  void OnLostFocus(rex::ui::UISetupEvent&) override { touch_->ReleaseAll(); }
-  void OnMinimized(rex::ui::UIEvent&) override { touch_->ReleaseAll(); }
+  void OnLostFocus(rex::ui::UISetupEvent&) override {
+    touch_->ReleaseAll();
+#if defined(__ANDROID__)
+    StopPhoneVibration();
+#endif
+  }
+  void OnMinimized(rex::ui::UIEvent&) override {
+    touch_->ReleaseAll();
+#if defined(__ANDROID__)
+    StopPhoneVibration();
+#endif
+  }
   void OnResize(rex::ui::UISetupEvent& e) override {
     if (e.target()) UpdateViewport(e.target());
   }
@@ -656,6 +823,7 @@ class TouchInputDriver final : public rex::input::InputDriver,
       window->RemoveListener(this);
 #if defined(__ANDROID__)
       SDL_RemoveEventWatch(&TouchEventWatch, touch_.get());
+      ClosePhoneHaptic();
 #endif
     });
     touch_->ReleaseAll();
@@ -668,101 +836,6 @@ class TouchInputDriver final : public rex::input::InputDriver,
   touch::PadState last_pad_;
   uint32_t packet_number_ = 0;
 };
-
-constexpr float kIdleFillAlpha = 0.18f;
-constexpr float kPressedFillAlpha = 0.45f;
-constexpr float kOutlineAlpha = 0.70f;
-constexpr float kLabelAlpha = 0.90f;
-constexpr float kIdleStickAlpha = 0.5f;
-constexpr float kKnobRadius = 0.45f;
-constexpr float kShortLabelSize = 0.70f;
-constexpr float kLongLabelSize = 0.42f;
-constexpr float kMinOutline = 1.5f;
-constexpr float kOutlineRatio = 0.06f;
-constexpr int kGearTeeth = 8;
-constexpr float kGearHubRadius = 0.30f;
-constexpr float kGearToothInner = 0.38f;
-constexpr float kGearToothOuter = 0.62f;
-constexpr float kGearToothWidth = 0.16f;
-constexpr float kSightRing = 0.32f;
-constexpr float kSightTickInner = 0.20f;
-constexpr float kSightTickOuter = 0.52f;
-constexpr float kSightDot = 0.06f;
-constexpr float kSightWidth = 0.05f;
-constexpr float kTwoPi = 6.28318530718f;
-
-ImU32 White(float alpha) {
-  const int a = std::clamp(static_cast<int>(alpha * 255.0f + 0.5f), 0, 255);
-  return IM_COL32(255, 255, 255, a);
-}
-
-void DrawLabel(ImDrawList* list, ImVec2 centre, float radius, const char* text, float alpha) {
-  ImFont* font = ImGui::GetFont();
-  const float size = radius * (std::strlen(text) <= 2 ? kShortLabelSize : kLongLabelSize);
-  const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-  const ImVec2 pos(centre.x - extent.x * 0.5f, centre.y - extent.y * 0.5f);
-  list->AddText(font, size, pos, White(alpha * kLabelAlpha), text);
-}
-
-void DrawRing(ImDrawList* list, ImVec2 centre, float radius, float fill_alpha, float alpha) {
-  list->AddCircleFilled(centre, radius, White(alpha * fill_alpha));
-  list->AddCircle(centre, radius, White(alpha * kOutlineAlpha), 0,
-                  std::max(kMinOutline, radius * kOutlineRatio));
-}
-
-void DrawGear(ImDrawList* list, ImVec2 centre, float radius, float alpha) {
-  const ImU32 colour = White(alpha * kLabelAlpha);
-  const float width = std::max(kMinOutline, radius * kGearToothWidth);
-  list->AddCircle(centre, radius * kGearHubRadius, colour, 0, width);
-  for (int i = 0; i < kGearTeeth; ++i) {
-    const float angle = kTwoPi * static_cast<float>(i) / static_cast<float>(kGearTeeth);
-    const ImVec2 dir(std::cos(angle), std::sin(angle));
-    list->AddLine(ImVec2(centre.x + dir.x * radius * kGearToothInner,
-                         centre.y + dir.y * radius * kGearToothInner),
-                  ImVec2(centre.x + dir.x * radius * kGearToothOuter,
-                         centre.y + dir.y * radius * kGearToothOuter),
-                  colour, width);
-  }
-}
-
-// A gunsight: a ring with four ticks across it and a dot in the middle.
-void DrawSight(ImDrawList* list, ImVec2 centre, float radius, float alpha) {
-  const ImU32 colour = White(alpha * kLabelAlpha);
-  const float width = std::max(kMinOutline, radius * kSightWidth);
-  list->AddCircle(centre, radius * kSightRing, colour, 0, width);
-  list->AddCircleFilled(centre, std::max(kMinOutline, radius * kSightDot), colour);
-  for (const ImVec2 dir : {ImVec2(1, 0), ImVec2(-1, 0), ImVec2(0, 1), ImVec2(0, -1)}) {
-    list->AddLine(ImVec2(centre.x + dir.x * radius * kSightTickInner, centre.y + dir.y * radius * kSightTickInner),
-                  ImVec2(centre.x + dir.x * radius * kSightTickOuter, centre.y + dir.y * radius * kSightTickOuter),
-                  colour, width);
-  }
-}
-
-void DrawButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha) {
-  const ImVec2 centre(view.x * k, view.y * k);
-  const float radius = view.radius * k;
-  DrawRing(list, centre, radius, view.pressed ? kPressedFillAlpha : kIdleFillAlpha, alpha);
-  if (view.id == touch::ControlId::kSettings) {
-    DrawGear(list, centre, radius, alpha);
-  } else if (view.id == touch::ControlId::kAimFire) {
-    DrawSight(list, centre, radius, alpha);
-  } else {
-    DrawLabel(list, centre, radius, view.label, alpha);
-  }
-}
-
-void DrawStick(ImDrawList* list, const touch::StickView& stick, float k, float alpha) {
-  const ImVec2 base(stick.base_x * k, stick.base_y * k);
-  const float radius = stick.radius * k;
-  if (!stick.active) {
-    DrawRing(list, base, radius, kIdleFillAlpha, alpha * kIdleStickAlpha);
-    DrawLabel(list, base, radius, "Move", alpha * kIdleStickAlpha);
-    return;
-  }
-  DrawRing(list, base, radius, kIdleFillAlpha, alpha);
-  const ImVec2 knob(stick.knob_x * k, stick.knob_y * k);
-  list->AddCircleFilled(knob, radius * kKnobRadius, White(alpha * kPressedFillAlpha));
-}
 
 class TouchOverlay final : public rex::ui::ImGuiDialog {
  public:
@@ -786,9 +859,10 @@ class TouchOverlay final : public rex::ui::ImGuiDialog {
     // Behind every ImGui window, so the runtime's settings and console stay on top.
     ImDrawList* list = ImGui::GetBackgroundDrawList();
     for (const touch::ControlView& view : touch_->Controls(now)) {
-      DrawButton(list, view, k, alpha);
+      if (touch_->settings_only() && view.id != touch::ControlId::kSettings) continue;
+      touch_draw::DrawButton(list, view, k, alpha);
     }
-    DrawStick(list, touch_->Stick(), k, alpha);
+    if (!touch_->settings_only()) touch_draw::DrawStick(list, touch_->Stick(), k, alpha);
   }
 
  private:
@@ -811,7 +885,11 @@ touch::LookAngles TakeTouchLook() {
 }
 
 void DrawTouchButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha) {
-  DrawButton(list, view, k, alpha);
+  touch_draw::DrawButton(list, view, k, alpha);
+}
+
+void DrawTouchSelection(ImDrawList* list, const touch::ControlView& view, uint32_t colour) {
+  touch_draw::DrawOutline(list, view, 1.f, 3.f, colour, 2.5f);
 }
 
 uint16_t TakeStickPress() {
@@ -835,12 +913,23 @@ std::shared_ptr<TouchControls> CreateTouchControls(bool has_touchscreen) {
   const bool on = mode == "on" || (mode == "auto" && has_touchscreen);
   REXLOG_INFO("TOUCH controls {} (gow2_touch={}, touchscreen {})", on ? "on" : "off", mode,
               has_touchscreen ? "present" : "absent");
-  if (!on) return nullptr;
+  if (!on) {
+#if defined(__ANDROID__)
+    if (has_touchscreen) {
+      auto button = std::make_shared<TouchControls>(true);
+      button->SetLayout(touch::ParseLayout(REXCVAR_GET(gow2_touch_layout)));
+      return button;
+    }
+#endif
+    return nullptr;
+  }
   auto touch = std::make_shared<TouchControls>();
   g_touch_controls = touch;
   ApplyTouchLayout(REXCVAR_GET(gow2_touch_layout));
   return touch;
 }
+
+bool HasTouchControls(const std::shared_ptr<TouchControls>& touch) { return touch && !touch->settings_only(); }
 
 void AddTouchDriver(rex::RuntimeConfig& config, std::shared_ptr<TouchControls> touch) {
   if (!touch) return;

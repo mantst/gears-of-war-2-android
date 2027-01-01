@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Santiago Quiroz Upegui and the gow2-recomp contributors
 #include "gow2_pause.h"
+#include "gow2_options_overlay.h"
 
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,7 @@ std::mutex g_mutex;
 std::condition_variable g_changed;
 bool g_menu_open = false;
 bool g_away = false;
+bool g_left = false;  // the app left the screen and the engine has not seen it yet
 Clock::time_point g_run_until{};
 
 template <typename Edit>
@@ -53,9 +55,6 @@ bool Wanted() {
   return REXCVAR_GET(gow2_pause_when_idle) && Clock::now() >= g_run_until;
 }
 
-// Other players' games go on, and they would drop a player who stops answering.
-bool InNetworkSession() { return rex::kernel::xam::SessionRegistry().AnyActive(); }
-
 // The menu leaves its redraws to the game's frames as long as those arrive, so the last frame before a
 // pause leaves it waiting for one that never comes. Asking again gets it to redraw on its own.
 void RedrawMenu() {
@@ -69,12 +68,25 @@ void RedrawMenu() {
 
 }  // namespace
 
+// Other players' games go on, and they would drop a player who stops answering.
+bool InNetworkSession() { return rex::kernel::xam::SessionRegistry().AnyActive(); }
+
 void SetMenuOpen(bool open) {
   Change([open] { g_menu_open = open; });
 }
 
 void SetAway(bool away) {
-  Change([away] { g_away = away; });
+  Change([away] {
+    g_away = away;
+    if (away) g_left = true;
+  });
+}
+
+bool TakeLeft() {
+  std::lock_guard lock(g_mutex);
+  const bool left = g_left;
+  g_left = false;
+  return left && REXCVAR_GET(gow2_pause_when_idle) && !InNetworkSession();
 }
 
 void RunBriefly() {
@@ -115,6 +127,7 @@ bool WaitWhilePaused() {
 #if defined(__ANDROID__)
 extern "C" JNIEXPORT void JNICALL
 Java_com_santiquiroz_gow2recomp_Gow2Activity_nativeSetAway(JNIEnv*, jclass, jboolean away) {
+  if (away == JNI_TRUE) rex::glue::options::SaveOpenMenuForAway();
   rex::glue::pause::SetAway(away == JNI_TRUE);
 }
 #endif

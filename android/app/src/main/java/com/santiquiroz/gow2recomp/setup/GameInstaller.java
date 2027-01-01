@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class GameInstaller {
     private static final int BUFFER_SIZE = 1024 * 1024;
     private static final long PROGRESS_INTERVAL_NANOS = 100_000_000L;
+    private static final Object FOLDER_LOCK = new Object();
 
     private GameInstaller() {
     }
@@ -30,31 +31,42 @@ public final class GameInstaller {
             File stagingDir, ProgressListener listener, AtomicBoolean cancelled)
             throws IOException, GameSetupException {
         List<TreeEntry> entries = DocumentTreeReader.listFiles(resolver, treeUri);
-        requireMainExecutableAtRoot(entries);
+        requireValidGameFolder(entries);
         long total = totalSize(entries);
-        requireFreeSpace(total, stagingDir);
         try {
             prepareStagingDir(stagingDir);
+            requireFreeSpace(total, stagingDir);
             copyAll(resolver, treeUri, entries, stagingDir, total, listener, cancelled);
             replaceGameFolder(gameDir, stagingDir);
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | GameSetupException | RuntimeException e) {
             deleteQuietly(stagingDir);
             throw e;
         }
     }
 
-    private static void requireMainExecutableAtRoot(List<TreeEntry> entries)
+    private static void requireValidGameFolder(List<TreeEntry> entries)
             throws GameSetupException {
         List<String> rootNames = new ArrayList<>();
-        for (TreeEntry entry : entries) {
-            if (!entry.relativePath().contains("/")) {
-                rootNames.add(entry.relativePath());
+        String[] paths = new String[entries.size()];
+        long[] sizes = new long[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            TreeEntry entry = entries.get(i);
+            paths[i] = entry.relativePath();
+            // Some file apps report no size; such a file counts as not empty.
+            sizes[i] = Math.max(1L, entry.sizeBytes());
+            if (!paths[i].contains("/")) {
+                rootNames.add(paths[i]);
             }
         }
         if (!GameFolder.containsMainExecutable(rootNames.toArray(new String[0]))) {
             throw new GameSetupException("default.xex was not found in the chosen folder."
                     + " Choose the folder that contains default.xex"
                     + " (your own extracted copy of the game).");
+        }
+        if (!GameFolder.containsGameData(paths, sizes)) {
+            throw new GameSetupException("The GearGame data folder is missing or empty in the"
+                    + " chosen folder. Choose the full extracted copy of Gears of War 2"
+                    + " (containing default.xex and the GearGame folder).");
         }
     }
 
@@ -165,12 +177,45 @@ public final class GameInstaller {
     }
 
     static void replaceGameFolder(File gameDir, File stagingDir) throws IOException {
-        if (gameDir.exists()) {
-            deleteRecursively(gameDir);
+        File previous = previousDir(gameDir);
+        synchronized (FOLDER_LOCK) {
+            boolean movedOld = false;
+            if (gameDir.exists()) {
+                if (previous.exists()) {
+                    deleteRecursively(previous);
+                }
+                if (!gameDir.renameTo(previous)) {
+                    throw new IOException("cannot move " + gameDir + " to " + previous);
+                }
+                movedOld = true;
+            }
+            if (!stagingDir.renameTo(gameDir)) {
+                if (movedOld) {
+                    // Best effort restore so the previous working copy is not lost.
+                    previous.renameTo(gameDir);
+                }
+                throw new IOException("cannot move " + stagingDir + " to " + gameDir);
+            }
+            deleteQuietly(previous);
         }
-        if (!stagingDir.renameTo(gameDir)) {
-            throw new IOException("cannot move " + stagingDir + " to " + gameDir);
+    }
+
+    public static void recoverPrevious(File gameDir) {
+        File previous = previousDir(gameDir);
+        synchronized (FOLDER_LOCK) {
+            if (!previous.exists()) {
+                return;
+            }
+            if (!gameDir.exists()) {
+                previous.renameTo(gameDir);
+            } else {
+                deleteQuietly(previous);
+            }
         }
+    }
+
+    private static File previousDir(File gameDir) {
+        return new File(gameDir.getParentFile(), gameDir.getName() + ".previous");
     }
 
     private static final class ProgressState {

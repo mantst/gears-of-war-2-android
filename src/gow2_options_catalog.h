@@ -14,10 +14,10 @@ namespace rex::glue::options {
 
 enum class Lang : uint8_t { kEn, kEs };
 
-enum class Tab : uint8_t { kDisplay, kGraphics, kControls, kTouch, kMultiplayer, kSaves, kAudio, kSystem };
+enum class Tab : uint8_t { kDisplay, kGraphics, kControls, kTouch, kMultiplayer, kSaves, kAudio, kJournal, kSystem };
 
 // kMain rows sit in their tab; the other pages open from an action row and close with Back.
-enum class Page : uint8_t { kMain, kKeybinds, kPadButtons, kHost, kTexturePackBuilder };
+enum class Page : uint8_t { kMain, kKeybinds, kPadButtons, kKeyboardMouse, kHost, kTexturePackBuilder };
 
 enum class Kind : uint8_t {
   kToggle,   // "true" / "false"
@@ -90,8 +90,8 @@ struct Setting {
 
 enum class TextId : uint8_t {
   kTitle,
-  kTabDisplay, kTabGraphics, kTabControls, kTabTouch, kTabMultiplayer, kTabSaves, kTabAudio, kTabSystem,
-  kPageKeybinds, kPagePadButtons, kPageHost, kPageTexturePackBuilder,
+  kTabDisplay, kTabGraphics, kTabControls, kTabTouch, kTabMultiplayer, kTabSaves, kTabAudio, kTabJournal, kTabSystem,
+  kPageKeybinds, kPagePadButtons, kPageKeyboardMouse, kPageHost, kPageTexturePackBuilder,
   kOn, kOff,
   kApplyNow, kApplyNextLevel, kApplyRestart,
   kRestartBanner,      // followed by the labels of the pending rows
@@ -105,6 +105,8 @@ enum class TextId : uint8_t {
   kHintMove, kQuitTitle, kQuitConfirm, kQuitCancel, kQuitSavesNote,
   kRestartTitle, kRestartNote, kRestartNow, kRestartLater, kOpeningDownload,
   kCineSkip, kCineHostOnly,
+  kResetTitle, kResetNote, kResetConfirm,
+  kDeleteShadersTitle, kDeleteShadersNote, kDeleteShadersConfirm,
 };
 
 const std::vector<Setting>& Catalog();

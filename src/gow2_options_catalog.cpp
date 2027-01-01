@@ -251,6 +251,16 @@ void AddDisplay(std::vector<Setting>& out) {
           C("75", "75%", "75%"), C("100", "100%", "100%"), C("125", "125%", "125%"),
       }});
   out.push_back(Setting{
+      .id = "gow2_color_filter",
+      .tab = Tab::kDisplay,
+      .kind = Kind::kToggle,
+      .apply = Apply::kNow,
+      .platforms = kAllPlatforms,
+      .label_en = "Game color filter",
+      .label_es = "Filtro de color del juego",
+      .help_en = "The original's own color look for each scene. Off shows the plain colors.",
+      .help_es = "El tono de color propio del original en cada escena. Apagado muestra los colores sin filtro."});
+  out.push_back(Setting{
       .id = "gow2_show_fps",
       .tab = Tab::kDisplay,
       .kind = Kind::kToggle,
@@ -677,12 +687,11 @@ constexpr QualityLabel kQualityLabels[] = {
     {"DynamicLights", "Dynamic lights", "Luces dinámicas", "Lighting from moving and changing light sources.", "Iluminación de fuentes de luz móviles y cambiantes."},
     {"CompositeDynamicLights", "Composite dynamic lights", "Luces dinámicas combinadas", "Combines dynamic lights for cheaper object lighting.", "Combina luces dinámicas para iluminar objetos con menor coste."},
     {"Bloom", "Bloom", "Resplandor", "Glow around bright lights and highlights.", "Resplandor alrededor de luces y reflejos brillantes."},
-    {"UseHighQualityBloom", "High quality bloom", "Resplandor de alta calidad", "Uses the higher quality bloom filter.", "Usa el filtro de resplandor de mayor calidad."},
     {"MotionBlur", "Motion blur", "Desenfoque de movimiento", "Blurs movement to soften rapid motion.", "Desenfoca los movimientos rápidos."},
     {"DepthOfField", "Depth of field", "Profundidad de campo", "Blurs objects outside the camera's focus.", "Desenfoca los objetos fuera del foco de la cámara."},
     {"AmbientOcclusion", "Ambient occlusion", "Oclusión ambiental", "Adds contact shading in corners and creases.", "Añade sombras de contacto en rincones y pliegues."},
     {"LensFlares", "Lens flares", "Destellos de lente", "Camera glare from bright light sources.", "Destellos de cámara de las fuentes de luz brillantes."},
-    {"Distortion", "Distortion", "Distorsión", "Heat haze and other screen distortion effects.", "Ondas de calor y otros efectos de distorsión de pantalla."},
+    {"Distortion", "Heat haze", "Ondas de calor", "Hot air that shimmers over fires and explosions, and similar effects that bend the picture.", "Aire caliente que ondula sobre fuegos y explosiones, y efectos parecidos que deforman la imagen."},
     {"StaticDecals", "Static decals", "Calcomanías estáticas", "Surface details such as stains and marks on scenery.", "Detalles como manchas y marcas sobre el escenario."},
     {"DynamicDecals", "Dynamic decals", "Calcomanías dinámicas", "Runtime surface marks such as bullet impacts.", "Marcas creadas durante el juego, como impactos de bala."},
     {"FogVolumes", "Fog volumes", "Volúmenes de niebla", "Local fog volumes used by the game's environments.", "Volúmenes locales de niebla de los escenarios."},
@@ -701,8 +710,10 @@ constexpr QualityLabel kQualityLabels[] = {
 std::vector<Choice> QualityChoices(const graphics_quality::Setting& setting) {
   std::vector<Choice> choices{C("auto", "Auto (retail on PC)", "Auto (original en PC)")};
   for (const auto value : setting.choices) {
-    if (value == "auto") continue;
-    if (value == "on") choices.push_back(C(value, "On", "Encendido"));
+    if (value == "auto" || (setting.key == "AmbientOcclusion" && value == "medium")) continue;
+    if (value == "on" && graphics_quality::HasLow(setting)) choices.push_back(C(value, "High", "Alto"));
+    else if (value == "on") choices.push_back(C(value, "On", "Encendido"));
+    else if (value == "low") choices.push_back(C(value, "Low", "Bajo"));
     else if (value == "off") choices.push_back(C(value, "Off", "Apagado"));
     else choices.push_back(V(value));
   }
@@ -711,11 +722,11 @@ std::vector<Choice> QualityChoices(const graphics_quality::Setting& setting) {
 
 void AddGraphicsQuality(std::vector<Setting>& out) {
   out.push_back(Setting{.id = "game_quality_group", .tab = Tab::kGraphics,
-      .kind = Kind::kInfo, .label_en = "Game quality", .label_es = "Calidad del juego"});
+      .kind = Kind::kInfo, .label_en = "Graphics quality", .label_es = "Calidad gráfica"});
   out.push_back(Setting{.id = "gow2_gfx_preset", .tab = Tab::kGraphics,
       .kind = Kind::kChoice, .apply = Apply::kRestart,
       .label_en = "Quality preset", .label_es = "Preajuste de calidad",
-      .help_en = "Sets game quality together; individual changes show Custom. Restart required. Raw engine settings take priority.",
+      .help_en = "Sets graphics quality together; individual changes show Custom. Restart required. Raw engine settings take priority.",
       .help_es = "Ajusta la calidad en conjunto; los cambios individuales muestran Personalizado. Requiere reiniciar. Los ajustes del motor tienen prioridad.",
       .choices = {C("low", "Low", "Bajo"), C("medium", "Medium", "Medio"),
                   C("high", "High (retail)", "Alto (original)"), C("custom", "Custom", "Personalizado")}});
@@ -729,7 +740,7 @@ void AddGraphicsQuality(std::vector<Setting>& out) {
     for (const auto& label : kQualityLabels) {
       if (label.key != setting.key) continue;
       out.push_back(Setting{.id = setting.id, .tab = Tab::kGraphics,
-          .kind = Kind::kChoice, .apply = Apply::kRestart,
+          .kind = Kind::kChoice, .apply = graphics_quality::IsLive(setting.key) ? Apply::kNow : Apply::kRestart,
           .label_en = label.en, .label_es = label.es,
           .help_en = label.help_en, .help_es = label.help_es,
           .choices = QualityChoices(setting)});
@@ -932,7 +943,7 @@ void AddGraphicsPatches(std::vector<Setting>& out) {
       .advanced = true,
       .label_en = "Engine settings",
       .label_es = "Ajustes del motor",
-      .help_en = "Overrides Game quality rows with raw [SystemSettings], e.g. LightEnvironmentShadows=0;DynamicShadows=0.",
+      .help_en = "Overrides Graphics quality rows with raw [SystemSettings], e.g. LightEnvironmentShadows=0;DynamicShadows=0.",
       .help_es =
           "Sobrescribe Calidad del juego con [SystemSettings], p. ej. LightEnvironmentShadows=0;DynamicShadows=0.",
       .max_length = 200});
@@ -1147,6 +1158,16 @@ void AddControls(std::vector<Setting>& out) {
       .step = 0.05,
       .decimals = 2});
   out.push_back(Setting{
+      .id = "input_vibration",
+      .tab = Tab::kControls,
+      .kind = Kind::kToggle,
+      .apply = Apply::kNow,
+      .platforms = kAllPlatforms,
+      .label_en = "Vibration",
+      .label_es = "Vibración",
+      .help_en = "Controller rumble, or phone vibration on Android when no controller rumbles.",
+      .help_es = "Vibración del mando o del teléfono en Android si el mando no tiene vibración."});
+  out.push_back(Setting{
       .id = "keybindings",
       .tab = Tab::kControls,
       .kind = Kind::kAction,
@@ -1162,8 +1183,8 @@ void AddControls(std::vector<Setting>& out) {
       .kind = Kind::kAction,
       .apply = Apply::kNow,
       .platforms = kAllPlatforms,
-      .label_en = "Controller buttons",
-      .label_es = "Botones del mando",
+      .label_en = "Controller mapping",
+      .label_es = "Asignación del mando",
       .help_en = "Choose which controller button presses each of the game's buttons.",
       .help_es = "Elige qué botón del mando pulsa cada botón del juego."});
   out.push_back(Setting{
@@ -1918,6 +1939,30 @@ void AddAudio(std::vector<Setting>& out) {
       .decimals = 0});
 }
 
+void AddJournal(std::vector<Setting>& out) {
+  out.push_back(Setting{
+      .id = "gow2_view_achievements",
+      .tab = Tab::kJournal,
+      .kind = Kind::kAction,
+      .apply = Apply::kNow,
+      .platforms = kAllPlatforms,
+      .need = Need::kGameRunning,
+      .label_en = "Achievements",
+      .label_es = "Logros",
+      .help_en = "View unlocked and locked achievements and Gamerscore.",
+      .help_es = "Ver los logros desbloqueados y pendientes y la puntuación de jugador."});
+  out.push_back(Setting{
+      .id = "gow2_view_collectibles",
+      .tab = Tab::kJournal,
+      .kind = Kind::kAction,
+      .apply = Apply::kNow,
+      .platforms = kAllPlatforms,
+      .label_en = "Collectibles",
+      .label_es = "Coleccionables",
+      .help_en = "View found and missing campaign collectibles by chapter.",
+      .help_es = "Ver los coleccionables encontrados y pendientes por capítulo."});
+}
+
 void AddSystem(std::vector<Setting>& out) {
   out.push_back(Setting{
       .id = "update_status",
@@ -2175,20 +2220,31 @@ void AddSystem(std::vector<Setting>& out) {
       .help_en = "This build of the port.",
       .help_es = "Esta versión del port."});
   out.push_back(Setting{
+      .id = "gow2_menu_shortcut",
+      .tab = Tab::kSystem,
+      .kind = Kind::kChoice,
+      .apply = Apply::kNow,
+      .platforms = kAndroid,
+      .label_en = "Open this menu",
+      .label_es = "Abrir este menú",
+      .help_en = "Which controller buttons open this menu. Hold Select: for one second. On the screen: the gear; with touch controls off, touch the screen to show it. In the game: Options > Device Options.",
+      .help_es = "Qué botones del mando abren este menú. Mantener Select: un segundo. En la pantalla: el engranaje; con los controles táctiles desactivados, toca la pantalla para verlo. En el juego: Opciones > Opciones del dispositivo.",
+      .choices = {
+          C("any", "Any of these", "Cualquiera"),
+          C("hold_select", "Hold Select", "Mantener Select"),
+          C("sticks", "L3 + R3", "L3 + R3"),
+          C("select_start", "Select + Start", "Select + Start"),
+      }});
+  out.push_back(Setting{
       .id = "menu_shortcut",
       .tab = Tab::kSystem,
       .kind = Kind::kInfo,
       .apply = Apply::kNow,
-      .platforms = kAllPlatforms,
+      .platforms = kDesktop,
       .label_en = "Open this menu",
       .label_es = "Abrir este menú",
-#if defined(__ANDROID__)
-      .help_en = "Gear, or press both sticks (L3 + R3) or Select + Start on a controller, or Options > Device Options in the game.",
-      .help_es = "Engranaje, o pulsa ambos sticks (L3 + R3) o Select + Start en el mando, u Opciones > Opciones del dispositivo en el juego."});
-#else
       .help_en = "F10, or press both sticks (L3 + R3) or Back + Start on a controller, or Options > PC Options in the game.",
       .help_es = "F10, o pulsa ambos sticks (L3 + R3) o Back + Start en el mando, u Opciones > Opciones de PC en el juego."});
-#endif
 }
 
 std::vector<Setting> BuildCatalog() {
@@ -2206,6 +2262,7 @@ std::vector<Setting> BuildCatalog() {
   AddTexturePackBuilder(out);
   AddSaves(out);
   AddAudio(out);
+  AddJournal(out);
   AddSystem(out);
 #if defined(__ANDROID__)
   return PhoneCatalog(std::move(out));
@@ -2250,12 +2307,16 @@ std::string_view Text(TextId id, Lang lang) {
       return Pick("Saves", "Partidas", lang);
     case TextId::kTabAudio:
       return Pick("Audio", "Audio", lang);
+    case TextId::kTabJournal:
+      return Pick("Journal", "Diario", lang);
     case TextId::kTabSystem:
       return Pick("System", "Sistema", lang);
     case TextId::kPageKeybinds:
       return Pick("Key bindings", "Asignación de teclas", lang);
     case TextId::kPagePadButtons:
-      return Pick("Controller buttons", "Botones del mando", lang);
+      return Pick("Controller mapping", "Asignación del mando", lang);
+    case TextId::kPageKeyboardMouse:
+      return Pick("Keyboard and mouse", "Teclado y mouse", lang);
     case TextId::kPageHost:
       return Pick("Host over the internet", "Alojar por internet", lang);
     case TextId::kPageTexturePackBuilder:
@@ -2281,7 +2342,7 @@ std::string_view Text(TextId id, Lang lang) {
     case TextId::kUnsavedCancel:
       return Pick("Cancel", "Cancelar", lang);
     case TextId::kSaved:
-      return Pick("Saved to", "Guardado en", lang);
+      return Pick("Saved", "Guardado", lang);
     case TextId::kSaveFailed:
       return Pick("Could not save", "No se pudo guardar", lang);
     case TextId::kPressAKey:
@@ -2290,7 +2351,24 @@ std::string_view Text(TextId id, Lang lang) {
       return Pick("Change", "Cambiar", lang);
     case TextId::kHintBack:
       return Pick("Back", "Atrás", lang);
+    case TextId::kResetTitle:
+      return Pick("Reset all settings?", "¿Restablecer todos los ajustes?", lang);
+    case TextId::kResetNote:
+      return Pick("Your name, addresses, save location and touch button layout stay as they are. Press Apply afterwards to keep it.",
+                  "Tu nombre, las direcciones, la ubicación de las partidas y la disposición táctil no cambian. Pulsa Aplicar después para conservarlo.", lang);
+    case TextId::kResetConfirm:
+      return Pick("Reset", "Restablecer", lang);
+    case TextId::kDeleteShadersTitle:
+      return Pick("Delete the compiled shaders?", "¿Borrar los sombreadores compilados?", lang);
+    case TextId::kDeleteShadersNote:
+      return Pick("The next start prepares them again, which can take a few minutes. Your settings and saves stay.",
+                  "El próximo inicio los prepara de nuevo y puede tardar unos minutos. Tus ajustes y partidas no cambian.", lang);
+    case TextId::kDeleteShadersConfirm:
+      return Pick("Delete", "Borrar", lang);
     case TextId::kHintDefault:
+#if defined(__ANDROID__)
+      return Pick("Reset option", "Restablecer", lang);
+#endif
       return Pick("Default", "Predeterminado", lang);
     case TextId::kHintSave:
       return Pick("Save", "Guardar", lang);
@@ -2366,6 +2444,8 @@ std::string_view TabName(Tab tab, Lang lang) {
       return Text(TextId::kTabSaves, lang);
     case Tab::kAudio:
       return Text(TextId::kTabAudio, lang);
+    case Tab::kJournal:
+      return Text(TextId::kTabJournal, lang);
     case Tab::kSystem:
       return Text(TextId::kTabSystem, lang);
   }

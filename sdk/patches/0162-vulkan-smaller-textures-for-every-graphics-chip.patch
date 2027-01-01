@@ -1,0 +1,96 @@
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 09d7db4..aa63bba 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -471,7 +471,7 @@ class VulkanTextureCache final : public TextureCache {
+   static const HostFormatPair kHostFormatDXNUnaligned;
+   static const HostFormatPair kHostFormatDXT5AUnaligned;
+   HostFormatPair host_formats_[64];
+-  bool smaller_unpacked_textures_ = false;
++  bool smaller_textures_ = false;
+ 
+   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
+   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index 7d2a0d2..378da82 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -37,9 +37,9 @@
+ #include "pass_timing.h"
+ 
+ REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
+-REXCVAR_DEFINE_INT32(vulkan_smaller_unpacked_textures, -1, "GPU/Vulkan",
+-                     "Leave out mip level 0 of large block-compressed textures unpacked on the "
+-                     "host: -1 = on for Android with less than 7 GiB RAM, 0 = off, 1 = on")
++REXCVAR_DEFINE_INT32(vulkan_smaller_textures, -1, "GPU/Vulkan",
++                     "Leave out the largest level of block-compressed textures from 256 pixels on, a quarter of their "
++                     "memory is left: -1 = on for Android with less than 6.5 GiB RAM, 0 = off, 1 = on")
+     .range(-1, 1)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+@@ -859,7 +859,7 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
+   texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                  &mip_min_level, &mip_max_level);
+   uint32_t host_mip_min_level = mip_min_level;
+-  if (smaller_unpacked_textures_ && host_mip_min_level) {
++  if (smaller_textures_ && host_mip_min_level) {
+     TextureKey texture_key;
+     BindingInfoFromFetchConstant(fetch, texture_key, nullptr);
+     if (texture_key.is_valid) {
+@@ -4060,22 +4060,22 @@ bool VulkanTextureCache::Initialize() {
+     max_anisotropy_ = xenos::AnisoFilter::kDisabled;
+   }
+ 
+-  const int32_t smaller_unpacked_setting = REXCVAR_GET(vulkan_smaller_unpacked_textures);
++  const int32_t smaller_setting = REXCVAR_GET(vulkan_smaller_textures);
+   uint64_t memory_mb = 0;
+ #if REX_PLATFORM_ANDROID
+   const uint64_t memory_kib = ReadAndroidMemTotalKiB();
+   memory_mb = memory_kib >> 10;
+-  if (smaller_unpacked_setting < 0) {
+-    smaller_unpacked_textures_ = memory_kib > 0 && memory_kib < (UINT64_C(7) << 20);
++  if (smaller_setting < 0) {
++    smaller_textures_ = memory_kib > 0 && memory_kib < (UINT64_C(13) << 19);
+   } else {
+-    smaller_unpacked_textures_ = smaller_unpacked_setting > 0;
++    smaller_textures_ = smaller_setting > 0;
+   }
+ #else
+-  smaller_unpacked_textures_ = smaller_unpacked_setting > 0;
++  smaller_textures_ = smaller_setting > 0;
+ #endif
+   REXGPU_INFO(
+-      "TEXTURESIZE largest level of unpacked textures left out: {} (memory {} MB, setting {})",
+-      smaller_unpacked_textures_, memory_mb, smaller_unpacked_setting);
++      "TEXTURESIZE largest level of textures left out: {} (memory {} MB, setting {})",
++      smaller_textures_, memory_mb, smaller_setting);
+ 
+   return true;
+ }
+@@ -4134,7 +4134,7 @@ const VulkanTextureCache::HostFormatPair& VulkanTextureCache::GetHostFormatPair(
+ }
+ 
+ uint32_t VulkanTextureCache::GetLeftOutLevels(const TextureKey& key) const {
+-  if (!smaller_unpacked_textures_) {
++  if (!smaller_textures_) {
+     return 0;
+   }
+   if ((key.dimension != xenos::DataDimension::k2DOrStacked &&
+@@ -4152,11 +4152,12 @@ uint32_t VulkanTextureCache::GetLeftOutLevels(const TextureKey& key) const {
+       host_format_pair.format_signed.format == VK_FORMAT_UNDEFINED) {
+     return 0;
+   }
+-  if ((host_format_pair.format_unsigned.format != VK_FORMAT_UNDEFINED &&
+-       host_format_pair.format_unsigned.block_compressed) ||
+-      (host_format_pair.format_signed.format != VK_FORMAT_UNDEFINED &&
+-       host_format_pair.format_signed.block_compressed)) {
+-    return 0;
++  if (host_format_pair.format_unsigned.block_compressed || host_format_pair.format_signed.block_compressed) {
++    // The level that becomes the largest must consist of whole blocks, like the one left out.
++    if ((key.GetWidth() & (format_info->block_width * 2 - 1)) ||
++        (key.GetHeight() & (format_info->block_height * 2 - 1))) {
++      return 0;
++    }
+   }
+   return 1;
+ }

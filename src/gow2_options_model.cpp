@@ -158,7 +158,8 @@ void TrackChangedValue(State& state, std::string_view id, const Values& values) 
 
 void TrackQualityChanges(State& state, const Values& values) {
   for (const auto& [quality_id, original] : state.opened) {
-    if (!quality_id.starts_with("gow2_gfx_") || quality_id == "gow2_gfx_preset") continue;
+    const bool set_by_preset = quality_id.starts_with("gow2_gfx_") || quality_id == "anisotropic_override";
+    if (!set_by_preset || quality_id == "gow2_gfx_preset") continue;
     TrackChangedValue(state, quality_id, values);
   }
 }
@@ -212,6 +213,7 @@ struct PageAction {
 constexpr PageAction kPageActions[] = {
     {"keybindings", Page::kKeybinds},
     {"pad_buttons", Page::kPadButtons},
+    {"phone_keyboard_mouse", Page::kKeyboardMouse},
     {"host_online", Page::kHost},
     {"gow2_build_texture_pack", Page::kTexturePackBuilder},
 };
@@ -246,6 +248,16 @@ Outcome AcceptAction(State& state, const Setting& s, const std::vector<Setting>&
     state.prompt_choice = 1;
     return {};
   }
+  if (s.id == "reset_all") {
+    state.prompt = Prompt::kReset;
+    state.prompt_choice = 1;
+    return {};
+  }
+  if (s.id == "delete_shaders") {
+    state.prompt = Prompt::kDeleteShaders;
+    state.prompt_choice = 1;
+    return {};
+  }
   const auto* opens = PageActionFor(s.id);
   if (!opens) return {Outcome::Kind::kRunAction, std::string(s.id)};
   state.page = opens->page;
@@ -268,7 +280,8 @@ Outcome AcceptSelected(State& state, const std::vector<Setting>& catalog, Values
 
 void ReturnToMain(State& state, const std::vector<Setting>& catalog, const Values& values, const Context& ctx) {
   const auto action = ActionForPage(state.page);
-  state.page = Page::kMain;
+  const auto* opener = FindRow(catalog, action);
+  state.page = opener ? opener->page : Page::kMain;
   const auto rows = CurrentRows(state, catalog, values, ctx);
   const auto found = std::find_if(rows.begin(), rows.end(),
                                 [action](const Setting* s) { return s->id == action; });
@@ -294,6 +307,43 @@ Outcome HandlePrompt(State& state, Command command, Values& values) {
   if (state.prompt_choice != 1) return {};
   Discard(state, values);
   return {Outcome::Kind::kClose, {}};
+}
+
+// Every option of the menu, shown or not, back to its default; the changes still wait for Apply. What the
+// player typed (name, addresses) and where saves are kept are not settings to lose by accident.
+Outcome ResetAll(State& state, const std::vector<Setting>& catalog, Values& values, const Context& ctx) {
+  const auto reset = [&](const Setting& s) {
+    const bool own = s.kind == Kind::kText && s.id != "gow2_system_settings";
+    if (!CanReset(s.kind) || own || s.id == "gow2_save_dir" || IsDisabled(s, values, ctx)) return;
+    SetValue(state, s.id, values.Default(s.id), values);
+  };
+  for (const auto& s : catalog)
+    if (s.id != "gow2_gfx_preset") reset(s);
+  // Last: it sets several of the others together.
+  if (const auto* preset = FindRow(catalog, "gow2_gfx_preset")) reset(*preset);
+  ValidateSelection(state, catalog, values, ctx);
+  return {Outcome::Kind::kChanged, "reset_all"};
+}
+
+Outcome HandleResetPrompt(State& state, Command command, const std::vector<Setting>& catalog, Values& values,
+                          const Context& ctx) {
+  if (command == Command::kLeft) state.prompt_choice = std::clamp(state.prompt_choice - 1, 0, 1);
+  if (command == Command::kRight) state.prompt_choice = std::clamp(state.prompt_choice + 1, 0, 1);
+  if (command == Command::kBack) state.prompt = Prompt::kNone;
+  if (command != Command::kAccept) return {};
+  state.prompt = Prompt::kNone;
+  if (state.prompt_choice != 0) return {};
+  return ResetAll(state, catalog, values, ctx);
+}
+
+Outcome HandleDeleteShadersPrompt(State& state, Command command) {
+  if (command == Command::kLeft) state.prompt_choice = std::clamp(state.prompt_choice - 1, 0, 1);
+  if (command == Command::kRight) state.prompt_choice = std::clamp(state.prompt_choice + 1, 0, 1);
+  if (command == Command::kBack) state.prompt = Prompt::kNone;
+  if (command != Command::kAccept) return {};
+  state.prompt = Prompt::kNone;
+  if (state.prompt_choice != 0) return {};
+  return {Outcome::Kind::kRunAction, "delete_shaders"};
 }
 
 Outcome HandleQuitPrompt(State& state, Command command) {
@@ -449,6 +499,8 @@ Outcome Handle(State& state, Command command, const std::vector<Setting>& catalo
     return outcome;
   }
   if (state.prompt == Prompt::kQuit) return HandleQuitPrompt(state, command);
+  if (state.prompt == Prompt::kReset) return HandleResetPrompt(state, command, catalog, values, ctx);
+  if (state.prompt == Prompt::kDeleteShaders) return HandleDeleteShadersPrompt(state, command);
   if (state.prompt == Prompt::kRestart) return HandleRestartPrompt(state, command);
   if (command == Command::kQuit) {
     state.prompt = Prompt::kQuit;

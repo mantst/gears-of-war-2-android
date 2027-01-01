@@ -58,6 +58,10 @@ set(GOW2_SOURCES
     # Stage 2 test tooling (d-tools): dev only, every piece off unless its gow2_dev_* setting is set.
     src/gow2_engine_tick_hook.cpp
     src/gow2_decal_clip.cpp
+    src/gow2_hidden_objects.cpp
+    src/gow2_screen_effects.cpp
+    src/gow2_ambient_occlusion.cpp
+    src/gow2_heat_haze.cpp
     src/gow2_dev_commands.cpp
     src/gow2_dev_guest_calls.cpp
     src/gow2_dev_commands_hook.cpp
@@ -65,6 +69,8 @@ set(GOW2_SOURCES
     src/gow2_dev_map_change.cpp
     src/gow2_dev_cheats.cpp
     src/gow2_dev_cheats_table.cpp
+    src/gow2_ao_history.cpp
+    src/gow2_shadow_limit.cpp
     src/gow2_unlock_chapters.cpp
     src/gow2_unlock_chapters_table.cpp
     # In-game PC Options menu (src/gow2_options_*), its saving, actions and the settings it adds.
@@ -78,6 +84,7 @@ set(GOW2_SOURCES
     src/gow2_options_values.cpp
     src/gow2_options_values_text.cpp
     src/gow2_options_actions.cpp
+    src/gow2_collectibles.cpp
     src/gow2_host_line.cpp
     src/gow2_restart_args.cpp
     src/gow2_options_overlay.cpp
@@ -88,6 +95,8 @@ set(GOW2_SOURCES
     src/gow2_audio_volume.cpp
     src/gow2_frame_stats.cpp
     src/gow2_fps_counter.cpp
+    src/gow2_shader_list.cpp
+    src/gow2_shader_screen.cpp
     src/gow2_prompt_scan.cpp
     src/gow2_keycaps.cpp
     src/gow2_atlas_image.cpp
@@ -102,7 +111,7 @@ set(GOW2_SOURCES
 # The .rc names the .ico by path, so OBJECT_DEPENDS rebuilds the resource when the icon changes.
 if(WIN32)
     enable_language(RC)
-    list(APPEND GOW2_SOURCES src/gow2.rc src/gow2_update_check.cpp
+    list(APPEND GOW2_SOURCES src/gow2.rc src/gow2_update_check.cpp src/gow2_pause_menu.cpp src/gow2_touch_controls.cpp src/gow2_touch_model.cpp
         src/gow2_update_install.cpp src/gow2_disc_install.cpp
         src/gow2_texture_pack_builder.cpp src/gow2_agility.cpp)
     set_source_files_properties(src/gow2.rc PROPERTIES
@@ -236,6 +245,7 @@ add_executable(gow2_options_values_test EXCLUDE_FROM_ALL
 add_executable(gow2_options_actions_test EXCLUDE_FROM_ALL
     tools/tests/options_actions_test.cpp src/gow2_host_line.cpp src/gow2_restart_args.cpp)
 add_executable(gow2_fps_cap_test EXCLUDE_FROM_ALL tools/tests/fps_cap_test.cpp)
+add_executable(gow2_shader_list_test EXCLUDE_FROM_ALL tools/tests/shader_list_test.cpp)
 add_executable(gow2_gpu_pick_test EXCLUDE_FROM_ALL tools/tests/gpu_pick_test.cpp)
 add_executable(gow2_frame_stats_test EXCLUDE_FROM_ALL tools/tests/frame_stats_test.cpp)
 add_executable(gow2_update_check_test EXCLUDE_FROM_ALL tools/tests/update_check_test.cpp)

@@ -65,8 +65,9 @@ enum class ControlId : uint8_t {
   kRightThumb,
   kSettings,
   kAimFire,  // LT and RT together: aims and shoots with one finger
+  kMove,     // the left stick: its resting place and size, see TouchModel::Stick
 };
-constexpr size_t kControlCount = 17;
+constexpr size_t kControlCount = 18;
 
 // Who reads the pad: every guest thread that calls XamInputGetState, and the key-event reader, has
 // to see every press itself (the game thread reads every slow frame, another thread every 16 ms).
@@ -82,6 +83,14 @@ struct ControlSpec {
 };
 
 const std::array<ControlSpec, kControlCount>& DefaultLayout();
+
+// A control's outline in units of its radius: half its width and height, and the rounding of its corners.
+struct ControlShape {
+  float half_width = 1.0f;
+  float half_height = 1.0f;
+  float rounding = 1.0f;
+};
+ControlShape ShapeOf(ControlId id);
 
 // Where the player put a control: centre as fractions of the viewport, its own size on top of the
 // size of all controls, and whether it is shown at all.
@@ -135,6 +144,7 @@ struct ControlView {
 
 struct StickView {
   bool active = false;
+  bool visible = true;  // a hidden stick still works, it only shows under the finger
   float base_x = 0;
   float base_y = 0;
   float knob_x = 0;
@@ -251,6 +261,8 @@ class TouchModel {
                     int64_t now_ms);
   void PressControl(uint32_t pointer, ControlId id, float x, float y, int64_t now_ms);
   void RegisterPress(ControlId id, int64_t now_ms);
+  float StickRadius() const;
+  bool InStickZone(float x, float y) const;
   PointerTarget ClaimStickOrLook(float x, float y);
   void MoveDraggableButton(TrackedPointer& ptr, float x, float y, int64_t now_ms);
   void AddLookTravel(float dx, float dy, int64_t now_ms);

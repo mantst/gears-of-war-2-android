@@ -1,0 +1,1430 @@
+diff --git a/include/rex/filesystem/devices/host_path_device.h b/include/rex/filesystem/devices/host_path_device.h
+index 48100be..250199f 100644
+--- a/include/rex/filesystem/devices/host_path_device.h
++++ b/include/rex/filesystem/devices/host_path_device.h
+@@ -14,6 +14,7 @@
+ #include <string>
+ 
+ #include <rex/filesystem/device.h>
++#include <rex/filesystem/save_guard.h>
+ 
+ namespace rex::filesystem {
+ 
+@@ -37,6 +38,10 @@ class HostPathDevice : public Device {
+   bool allow_share_delete() const { return allow_share_delete_; }
+   const std::filesystem::path& host_path() const { return host_path_; }
+ 
++  // Set for save content, before any file of the device is opened.
++  void set_save_guard(std::shared_ptr<SaveGuard> guard) { save_guard_ = std::move(guard); }
++  const std::shared_ptr<SaveGuard>& save_guard() const { return save_guard_; }
++
+   const std::string& name() const override { return name_; }
+   uint32_t attributes() const override { return 0; }
+   uint32_t component_name_max_length() const override { return 255; }
+@@ -54,6 +59,7 @@ class HostPathDevice : public Device {
+   std::unique_ptr<Entry> root_entry_;
+   bool read_only_;
+   bool allow_share_delete_;
++  std::shared_ptr<SaveGuard> save_guard_;
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/devices/host_path_file.h b/include/rex/filesystem/devices/host_path_file.h
+index 789315c..dc569a2 100644
+--- a/include/rex/filesystem/devices/host_path_file.h
++++ b/include/rex/filesystem/devices/host_path_file.h
+@@ -16,6 +16,7 @@
+ 
+ #include <rex/filesystem.h>
+ #include <rex/filesystem/file.h>
++#include <rex/filesystem/save_guard.h>
+ 
+ namespace rex::filesystem {
+ 
+@@ -33,9 +34,15 @@ class HostPathFile : public File {
+   X_STATUS WriteSync(std::span<const uint8_t> buffer, size_t byte_offset,
+                      size_t* out_bytes_written) override;
+   X_STATUS SetLength(size_t length) override;
++  X_STATUS Flush() override;
+ 
+  private:
++  bool can_write() const;
++  // Records a failed change and returns its status.
++  X_STATUS Failed();
++
+   std::unique_ptr<rex::filesystem::FileHandle> file_handle_;
++  std::shared_ptr<SaveGuard> guard_;  // null outside save content
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/file.h b/include/rex/filesystem/file.h
+index 1f22413..bca02a7 100644
+--- a/include/rex/filesystem/file.h
++++ b/include/rex/filesystem/file.h
+@@ -57,6 +57,9 @@ class File {
+     return X_STATUS_NOT_IMPLEMENTED;
+   }
+ 
++  // Makes what was written durable. Nothing to do for read-only sources.
++  virtual X_STATUS Flush() { return X_STATUS_SUCCESS; }
++
+   // rex::filesystem::FileAccess
+   uint32_t file_access() const { return file_access_; }
+   const Entry* entry() const { return entry_; }
+diff --git a/include/rex/filesystem/save_guard.h b/include/rex/filesystem/save_guard.h
+new file mode 100644
+index 0000000..27bae49
+--- /dev/null
++++ b/include/rex/filesystem/save_guard.h
+@@ -0,0 +1,94 @@
++/**
++ ******************************************************************************
++ * ReXGlue - Xbox 360 static recompilation runtime                            *
++ ******************************************************************************
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++// Keeps the last good copy of each save file while the game rewrites it in
++// place, so a write cut short by a kill or a full disk can be undone.
++// Standalone on purpose: no kernel or logging dependency, so it can be tested.
++
++#pragma once
++
++#include <filesystem>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace rex::filesystem {
++
++class SaveGuard : public std::enable_shared_from_this<SaveGuard> {
++ public:
++  enum class Result { kOk, kDiskFull, kFailed };
++  using LogFn = void (*)(const std::string& message);
++  // Called between steps; tests use it to kill the process at a chosen point.
++  using StepFn = void (*)(const char* step);
++
++  // content_dir/<file> is kept in guard_dir/<file>.copy, and
++  // guard_dir/<file>.writing says a write is in progress.
++  static std::shared_ptr<SaveGuard> Create(std::filesystem::path content_dir,
++                                           std::filesystem::path guard_dir);
++  // The shared guard of a content directory. Its copies go to a sibling of the
++  // content type folder: <title>/SaveGuard/<type>/<name>.
++  static std::shared_ptr<SaveGuard> ForContent(const std::filesystem::path& content_dir);
++
++  static void SetLog(LogFn log);
++  static void SetStepHook(StepFn hook);
++  // Makes the entries of a directory durable.
++  static bool SyncDirectory(const std::filesystem::path& path);
++
++  // Call before a file is truncated, resized or written. writer identifies the
++  // open handle, or is null for a change made without one.
++  void BeforeChange(const std::filesystem::path& file, const void* writer);
++  // The change could not be made in full: the copy stays.
++  void ChangeFailed(const std::filesystem::path& file, bool disk_full);
++  // A handle with write access was closed. Only queues, so it is safe under
++  // locks; the sync happens on a background thread or in the next call here.
++  void WriterClosed(const std::filesystem::path& file, const void* writer);
++  // Explicit flush of one file, or of every file changed through this guard.
++  Result Flush(const std::filesystem::path& file);
++  Result FlushAll();
++  // The game is deleting this file or directory on purpose.
++  void Deleted(const std::filesystem::path& path);
++  // Puts back the copies of files whose write never finished.
++  void Recover();
++  // Finishes everything queued by WriterClosed.
++  void Drain();
++
++ private:
++  struct Session {
++    std::set<const void*> writers;
++    bool has_copy = false;
++    bool armed = false;  // the marker is on disk
++    Result error = Result::kOk;
++  };
++
++  SaveGuard(std::filesystem::path content_dir, std::filesystem::path guard_dir);
++
++  std::string Key(const std::filesystem::path& file) const;
++  std::filesystem::path CopyPath(const std::string& key) const;
++  std::filesystem::path MarkerPath(const std::string& key) const;
++
++  void DrainLocked();
++  Result CompleteLocked(const std::string& key, Session& session);
++  Result FlushLocked(const std::string& key);
++  bool Arm(const std::string& key);
++  void Disarm(const std::string& key);
++
++  const std::filesystem::path content_dir_;
++  const std::filesystem::path guard_dir_;
++
++  std::mutex mutex_;
++  std::map<std::string, Session> sessions_;
++
++  std::mutex closed_mutex_;
++  std::vector<std::pair<std::string, const void*>> closed_;
++};
++
++}  // namespace rex::filesystem
+diff --git a/include/rex/filesystem.h b/include/rex/filesystem.h
+index 2b9a384..65112f1 100644
+--- a/include/rex/filesystem.h
++++ b/include/rex/filesystem.h
+@@ -74,6 +74,15 @@ struct FileAccess {
+   static const uint32_t kFileAppendData = 0x00000004;
+ };
+ 
++// Why the last Write, SetLength or Flush of a FileHandle failed.
++enum class FileError {
++  kNone,
++  kDiskFull,
++  kAccessDenied,
++  kInvalidHandle,
++  kIo,
++};
++
+ class FileHandle {
+  public:
+   // Opens the file, failing if it doesn't exist.
+@@ -93,8 +102,8 @@ class FileHandle {
+                     size_t* out_bytes_read) = 0;
+ 
+   // Writes the given buffer to the file starting at the given offset.
+-  // The total number of bytes written is returned only if the complete
+-  // write succeeds.
++  // Returns true only if all of it was written. out_bytes_written is the
++  // number of bytes that did reach the file, also on failure.
+   virtual bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
+                      size_t* out_bytes_written) = 0;
+ 
+@@ -102,12 +111,15 @@ class FileHandle {
+   virtual bool SetLength(size_t length) = 0;
+ 
+   // Flushes any pending write buffers to the underlying filesystem.
+-  virtual void Flush() = 0;
++  virtual bool Flush() = 0;
++
++  FileError last_error() const { return last_error_; }
+ 
+  protected:
+   explicit FileHandle(const std::filesystem::path& path) : path_(path) {}
+ 
+   std::filesystem::path path_;
++  FileError last_error_ = FileError::kNone;
+ };
+ 
+ struct FileInfo {
+diff --git a/include/rex/system/xam/content_manager.h b/include/rex/system/xam/content_manager.h
+index 00806ab..dd4359b 100644
+--- a/include/rex/system/xam/content_manager.h
++++ b/include/rex/system/xam/content_manager.h
+@@ -157,6 +157,8 @@ class ContentManager {
+   X_RESULT OpenContent(const std::string_view root_name, uint64_t xuid,
+                        const XCONTENT_AGGREGATE_DATA& data, uint32_t& content_license);
+   X_RESULT CloseContent(const std::string_view root_name);
++  // Syncs the files of a mounted content to storage.
++  X_RESULT FlushContent(const std::string_view root_name);
+   X_RESULT GetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                std::vector<uint8_t>* buffer);
+   X_RESULT SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+diff --git a/include/rex/system/xfile.h b/include/rex/system/xfile.h
+index 6063f3c..787d3e2 100644
+--- a/include/rex/system/xfile.h
++++ b/include/rex/system/xfile.h
+@@ -100,6 +100,7 @@ class XFile : public XObject {
+                  uint32_t* out_bytes_written, uint32_t apc_context);
+ 
+   X_STATUS SetLength(size_t length);
++  X_STATUS Flush();
+   X_STATUS Rename(const std::filesystem::path& file_path);
+ 
+   void RegisterIOCompletionPort(uint32_t key, object_ref<XIOCompletion> port);
+diff --git a/include/rex/system/xtypes.h b/include/rex/system/xtypes.h
+index d0e8f67..aab5f6e 100644
+--- a/include/rex/system/xtypes.h
++++ b/include/rex/system/xtypes.h
+@@ -57,6 +57,7 @@ typedef uint32_t X_STATUS;
+ #define X_STATUS_INVALID_PAGE_PROTECTION ((X_STATUS)0xC0000045L)
+ #define X_STATUS_MUTANT_NOT_OWNED ((X_STATUS)0xC0000046L)
+ #define X_STATUS_THREAD_IS_TERMINATING ((X_STATUS)0xC000004BL)
++#define X_STATUS_DISK_FULL ((X_STATUS)0xC000007FL)
+ #define X_STATUS_PROCEDURE_NOT_FOUND ((X_STATUS)0xC000007AL)
+ #define X_STATUS_INSUFFICIENT_RESOURCES ((X_STATUS)0xC000009AL)
+ #define X_STATUS_MEMORY_NOT_ALLOCATED ((X_STATUS)0xC00000A0L)
+@@ -65,6 +66,7 @@ typedef uint32_t X_STATUS;
+ #define X_STATUS_INVALID_PARAMETER_1 ((X_STATUS)0xC00000EFL)
+ #define X_STATUS_INVALID_PARAMETER_2 ((X_STATUS)0xC00000F0L)
+ #define X_STATUS_INVALID_PARAMETER_3 ((X_STATUS)0xC00000F1L)
++#define X_STATUS_IO_DEVICE_ERROR ((X_STATUS)0xC0000185L)
+ #define X_STATUS_DLL_NOT_FOUND ((X_STATUS)0xC0000135L)
+ #define X_STATUS_ENTRYPOINT_NOT_FOUND ((X_STATUS)0xC0000139L)
+ #define X_STATUS_SEMAPHORE_LIMIT_EXCEEDED ((X_STATUS)0xC000012BL)
+@@ -85,6 +87,8 @@ typedef uint32_t X_RESULT;
+ #define X_ERROR_ACCESS_DENIED X_RESULT_FROM_WIN32(0x00000005L)
+ #define X_ERROR_INVALID_HANDLE X_RESULT_FROM_WIN32(0x00000006L)
+ #define X_ERROR_NO_MORE_FILES X_RESULT_FROM_WIN32(0x00000012L)
++#define X_ERROR_WRITE_FAULT X_RESULT_FROM_WIN32(0x0000001DL)
++#define X_ERROR_DISK_FULL X_RESULT_FROM_WIN32(0x00000070L)
+ #define X_ERROR_INVALID_PARAMETER X_RESULT_FROM_WIN32(0x00000057L)
+ #define X_ERROR_INSUFFICIENT_BUFFER X_RESULT_FROM_WIN32(0x0000007AL)
+ #define X_ERROR_INVALID_NAME X_RESULT_FROM_WIN32(0x0000007BL)
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index 26dba04..255f0de 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -221,18 +221,58 @@ class PosixFileHandle : public FileHandle {
+   }
+   bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
+              size_t* out_bytes_written) override {
+-    ssize_t out = pwrite(handle_, buffer, buffer_length, file_offset);
+-    if (out < 0) {
+-      *out_bytes_written = 0;
+-      return false;
++    const uint8_t* data = static_cast<const uint8_t*>(buffer);
++    size_t written = 0;
++    last_error_ = FileError::kNone;
++    // pwrite may write only part of the buffer.
++    while (written < buffer_length) {
++      ssize_t out = pwrite(handle_, data + written, buffer_length - written, file_offset + written);
++      if (out > 0) {
++        written += static_cast<size_t>(out);
++      } else if (out < 0 && errno == EINTR) {
++        continue;
++      } else {
++        last_error_ = out < 0 ? ErrorFromErrno(errno) : FileError::kIo;
++        break;
++      }
+     }
+-    *out_bytes_written = static_cast<size_t>(out);
+-    return true;
++    *out_bytes_written = written;
++    return written == buffer_length;
++  }
++  bool SetLength(size_t length) override {
++    return Succeeded([&] { return ftruncate(handle_, length); });
++  }
++  bool Flush() override {
++    return Succeeded([&] { return fsync(handle_); });
+   }
+-  bool SetLength(size_t length) override { return ftruncate(handle_, length) >= 0 ? true : false; }
+-  void Flush() override { fsync(handle_); }
+ 
+  private:
++  static FileError ErrorFromErrno(int error) {
++    switch (error) {
++      case ENOSPC:
++      case EDQUOT:
++      case EFBIG:
++        return FileError::kDiskFull;
++      case EACCES:
++      case EPERM:
++      case EROFS:
++        return FileError::kAccessDenied;
++      case EBADF:
++        return FileError::kInvalidHandle;
++      default:
++        return FileError::kIo;
++    }
++  }
++  template <typename Call>
++  bool Succeeded(Call call) {
++    int result;
++    do {
++      result = call();
++    } while (result != 0 && errno == EINTR);
++    last_error_ = result == 0 ? FileError::kNone : ErrorFromErrno(errno);
++    return result == 0;
++  }
++
+   int handle_ = -1;
+ };
+ 
+diff --git a/src/core/filesystem_win.cpp b/src/core/filesystem_win.cpp
+index c5a2c5d..8a08273 100644
+--- a/src/core/filesystem_win.cpp
++++ b/src/core/filesystem_win.cpp
+@@ -142,33 +142,53 @@ class Win32FileHandle : public FileHandle {
+   }
+   bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
+              size_t* out_bytes_written) override {
+-    *out_bytes_written = 0;
+-    OVERLAPPED overlapped;
+-    overlapped.Pointer = (PVOID)file_offset;
+-    overlapped.hEvent = NULL;
+-    DWORD bytes_written = 0;
+-    BOOL wrote = WriteFile(handle_, buffer, (DWORD)buffer_length, &bytes_written, &overlapped);
+-    if (wrote) {
+-      *out_bytes_written = bytes_written;
+-      return true;
+-    } else {
+-      return false;
++    const uint8_t* data = static_cast<const uint8_t*>(buffer);
++    size_t written = 0;
++    last_error_ = FileError::kNone;
++    // WriteFile may write only part of the buffer.
++    while (written < buffer_length) {
++      OVERLAPPED overlapped = {};
++      overlapped.Pointer = (PVOID)(file_offset + written);
++      DWORD chunk = 0;
++      BOOL wrote =
++          WriteFile(handle_, data + written, (DWORD)(buffer_length - written), &chunk, &overlapped);
++      written += chunk;
++      if (!wrote || !chunk) {
++        last_error_ = wrote ? FileError::kIo : ErrorFromWin32(GetLastError());
++        break;
++      }
+     }
++    *out_bytes_written = written;
++    return written == buffer_length;
+   }
+   bool SetLength(size_t length) override {
+     LARGE_INTEGER position;
+     position.QuadPart = length;
+-    if (!SetFilePointerEx(handle_, position, nullptr, SEEK_SET)) {
+-      return false;
+-    }
+-    if (!SetEndOfFile(handle_)) {
+-      return false;
+-    }
+-    return true;
++    return Succeeded(SetFilePointerEx(handle_, position, nullptr, SEEK_SET) &&
++                     SetEndOfFile(handle_));
+   }
+-  void Flush() override { FlushFileBuffers(handle_); }
++  bool Flush() override { return Succeeded(FlushFileBuffers(handle_)); }
+ 
+  private:
++  static FileError ErrorFromWin32(DWORD error) {
++    switch (error) {
++      case ERROR_DISK_FULL:
++      case ERROR_HANDLE_DISK_FULL:
++        return FileError::kDiskFull;
++      case ERROR_ACCESS_DENIED:
++      case ERROR_WRITE_PROTECT:
++        return FileError::kAccessDenied;
++      case ERROR_INVALID_HANDLE:
++        return FileError::kInvalidHandle;
++      default:
++        return FileError::kIo;
++    }
++  }
++  bool Succeeded(BOOL ok) {
++    last_error_ = ok ? FileError::kNone : ErrorFromWin32(GetLastError());
++    return ok != FALSE;
++  }
++
+   HANDLE handle_ = nullptr;
+ };
+ 
+diff --git a/src/filesystem/CMakeLists.txt b/src/filesystem/CMakeLists.txt
+index 577e4c9..4b6f58a 100644
+--- a/src/filesystem/CMakeLists.txt
++++ b/src/filesystem/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ add_library(rexfilesystem OBJECT
+     device.cpp
+     entry.cpp
++    save_guard.cpp
+     virtual_file_system.cpp
+     devices/disc_image_device.cpp
+     devices/disc_image_entry.cpp
+diff --git a/src/filesystem/devices/host_path_entry.cpp b/src/filesystem/devices/host_path_entry.cpp
+index 6650400..40c427c 100644
+--- a/src/filesystem/devices/host_path_entry.cpp
++++ b/src/filesystem/devices/host_path_entry.cpp
+@@ -75,6 +75,9 @@ bool HostPathEntry::Truncate() {
+   if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
+     return false;
+   }
++  if (const auto& guard = static_cast<HostPathDevice*>(device_)->save_guard()) {
++    guard->BeforeChange(host_path_, nullptr);
++  }
+   auto file_handle = rex::filesystem::FileHandle::OpenExisting(
+       host_path_, FileAccess::kGenericWrite,
+       static_cast<HostPathDevice*>(device_)->allow_share_delete());
+@@ -102,6 +105,10 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
+       return nullptr;
+     }
+   } else {
++    // "wb" empties a file that is on the host but not yet known here.
++    if (const auto& guard = static_cast<HostPathDevice*>(device_)->save_guard()) {
++      guard->BeforeChange(full_path, nullptr);
++    }
+     auto file = rex::filesystem::OpenFile(full_path, "wb");
+     if (!file) {
+       return nullptr;
+@@ -118,6 +125,11 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
+ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
+   auto full_path = host_path_ / rex::to_path(entry->name());
+   std::error_code ec;  // avoid exception on remove/remove_all failure
++  // Forget the kept copy first, so a deleted save cannot come back.
++  const auto& guard = static_cast<HostPathDevice*>(device_)->save_guard();
++  if (guard && std::filesystem::exists(full_path, ec)) {
++    guard->Deleted(full_path);
++  }
+   if (entry->attributes() & kFileAttributeDirectory) {
+     // Delete entire directory and contents.
+     auto removed = std::filesystem::remove_all(full_path, ec);
+@@ -147,6 +159,12 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
++  if (const auto& guard = static_cast<HostPathDevice*>(device_)->save_guard()) {
++    // A copy kept under either name no longer belongs to it.
++    guard->Deleted(host_path_);
++    guard->Deleted(new_host_path);
++  }
++
+   host_path_ = new_host_path;
+   return X_STATUS_SUCCESS;
+ }
+diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
+index 4c57a18..b439745 100644
+--- a/src/filesystem/devices/host_path_file.cpp
++++ b/src/filesystem/devices/host_path_file.cpp
+@@ -9,16 +9,47 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/host_path_entry.h>
+ #include <rex/filesystem/devices/host_path_file.h>
+ 
+ namespace rex::filesystem {
+ 
++namespace {
++
++X_STATUS StatusFromFileError(FileError error) {
++  switch (error) {
++    case FileError::kDiskFull:
++      return X_STATUS_DISK_FULL;
++    case FileError::kAccessDenied:
++      return X_STATUS_ACCESS_DENIED;
++    case FileError::kInvalidHandle:
++      return X_STATUS_INVALID_HANDLE;
++    default:
++      return X_STATUS_IO_DEVICE_ERROR;
++  }
++}
++
++}  // namespace
++
+ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
+                            std::unique_ptr<rex::filesystem::FileHandle> file_handle)
+-    : File(file_access, entry), file_handle_(std::move(file_handle)) {}
++    : File(file_access, entry),
++      file_handle_(std::move(file_handle)),
++      guard_(static_cast<HostPathDevice*>(entry->device())->save_guard()) {}
++
++HostPathFile::~HostPathFile() {
++  if (guard_ && can_write()) {
++    const std::filesystem::path path = file_handle_->path();
++    file_handle_.reset();
++    guard_->WriterClosed(path, this);
++  }
++}
+ 
+-HostPathFile::~HostPathFile() = default;
++bool HostPathFile::can_write() const {
++  return file_access_ &
++         (FileAccess::kGenericWrite | FileAccess::kFileWriteData | FileAccess::kFileAppendData);
++}
+ 
+ void HostPathFile::Destroy() {
+   delete this;
+@@ -39,16 +70,17 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+ 
+ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_offset,
+                                  size_t* out_bytes_written) {
+-  if (!(file_access_ &
+-        (FileAccess::kGenericWrite | FileAccess::kFileWriteData | FileAccess::kFileAppendData))) {
++  if (!can_write()) {
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
++  if (guard_ && !buffer.empty()) {
++    guard_->BeforeChange(file_handle_->path(), this);
++  }
+   if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
+     return X_STATUS_SUCCESS;
+-  } else {
+-    return X_STATUS_END_OF_FILE;
+   }
++  return Failed();
+ }
+ 
+ X_STATUS HostPathFile::SetLength(size_t length) {
+@@ -56,11 +88,41 @@ X_STATUS HostPathFile::SetLength(size_t length) {
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
++  if (guard_) {
++    guard_->BeforeChange(file_handle_->path(), this);
++  }
+   if (file_handle_->SetLength(length)) {
+     return X_STATUS_SUCCESS;
+-  } else {
+-    return X_STATUS_END_OF_FILE;
+   }
++  return Failed();
++}
++
++X_STATUS HostPathFile::Flush() {
++  if (!can_write()) {
++    return X_STATUS_SUCCESS;
++  }
++  if (!file_handle_->Flush()) {
++    return Failed();
++  }
++  if (guard_) {
++    switch (guard_->Flush(file_handle_->path())) {
++      case SaveGuard::Result::kDiskFull:
++        return X_STATUS_DISK_FULL;
++      case SaveGuard::Result::kFailed:
++        return X_STATUS_IO_DEVICE_ERROR;
++      default:
++        break;
++    }
++  }
++  return X_STATUS_SUCCESS;
++}
++
++X_STATUS HostPathFile::Failed() {
++  const FileError error = file_handle_->last_error();
++  if (guard_) {
++    guard_->ChangeFailed(file_handle_->path(), error == FileError::kDiskFull);
++  }
++  return StatusFromFileError(error);
+ }
+ 
+ }  // namespace rex::filesystem
+diff --git a/src/filesystem/save_guard.cpp b/src/filesystem/save_guard.cpp
+new file mode 100644
+index 0000000..ea34573
+--- /dev/null
++++ b/src/filesystem/save_guard.cpp
+@@ -0,0 +1,561 @@
++/**
++ ******************************************************************************
++ * ReXGlue - Xbox 360 static recompilation runtime                            *
++ ******************************************************************************
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#include <rex/filesystem/save_guard.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <system_error>
++#include <thread>
++
++#ifdef _WIN32
++#include <io.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++namespace rex::filesystem {
++
++namespace fs = std::filesystem;
++
++namespace {
++
++constexpr const char* kCopySuffix = ".copy";
++constexpr const char* kMarkerSuffix = ".writing";
++constexpr const char* kTempSuffix = ".tmp";
++constexpr uint64_t kFooterMagic = 0x3144524155474552ull;  // "REGUARD1"
++
++// Last bytes of a copy, written after the data.
++struct Footer {
++  uint64_t size;
++  uint64_t hash;
++  uint64_t magic;
++};
++
++std::atomic<SaveGuard::LogFn> log_fn{nullptr};
++std::atomic<SaveGuard::StepFn> step_fn{nullptr};
++
++void Log(const std::string& message) {
++  if (auto fn = log_fn.load()) {
++    fn(message);
++  } else {
++    std::fprintf(stderr, "save guard: %s\n", message.c_str());
++  }
++}
++
++void Step(const char* name) {
++  if (auto fn = step_fn.load()) {
++    fn(name);
++  }
++}
++
++FILE* Open(const fs::path& path, const char* mode) {
++#ifdef _WIN32
++  wchar_t wide_mode[8] = {};
++  for (size_t i = 0; i < 7 && mode[i]; ++i) {
++    wide_mode[i] = static_cast<wchar_t>(mode[i]);
++  }
++  return _wfopen(path.c_str(), wide_mode);
++#else
++  return std::fopen(path.c_str(), mode);
++#endif
++}
++
++bool SyncStream(FILE* file) {
++  if (std::fflush(file)) {
++    return false;
++  }
++#ifdef _WIN32
++  return _commit(_fileno(file)) == 0;
++#else
++  int result;
++  do {
++    result = fsync(fileno(file));
++  } while (result != 0 && errno == EINTR);
++  return result == 0;
++#endif
++}
++
++// A file that is gone has nothing left to sync.
++bool SyncFile(const fs::path& path) {
++  FILE* file = Open(path, "r+b");
++  if (!file) {
++    return errno == ENOENT;
++  }
++  bool ok = SyncStream(file);
++  int error = errno;
++  std::fclose(file);
++  errno = error;
++  return ok;
++}
++
++uint64_t Hash(uint64_t hash, const uint8_t* data, size_t size) {
++  for (size_t i = 0; i < size; ++i) {
++    hash = (hash ^ data[i]) * 0x100000001B3ull;
++  }
++  return hash;
++}
++constexpr uint64_t kHashSeed = 0xCBF29CE484222325ull;
++
++// Copies size bytes, returning their hash.
++bool CopyBytes(FILE* from, FILE* to, uint64_t size, uint64_t* out_hash) {
++  std::vector<uint8_t> buffer(64 * 1024);
++  uint64_t hash = kHashSeed;
++  while (size) {
++    size_t chunk = static_cast<size_t>(std::min<uint64_t>(size, buffer.size()));
++    if (std::fread(buffer.data(), 1, chunk, from) != chunk) {
++      return false;
++    }
++    if (to && std::fwrite(buffer.data(), 1, chunk, to) != chunk) {
++      return false;
++    }
++    hash = Hash(hash, buffer.data(), chunk);
++    size -= chunk;
++  }
++  *out_hash = hash;
++  return true;
++}
++
++// Synced temporary file plus rename, so the target is never half a copy.
++bool MakeCopy(const fs::path& source, const fs::path& copy) {
++  std::error_code ec;
++  Footer footer{fs::file_size(source, ec), 0, kFooterMagic};
++  if (ec) {
++    return false;
++  }
++  fs::path temp = copy;
++  temp += kTempSuffix;
++  FILE* from = Open(source, "rb");
++  FILE* to = from ? Open(temp, "wb") : nullptr;
++  bool ok = to && CopyBytes(from, to, footer.size, &footer.hash) && !std::fflush(to);
++  if (ok) {
++    Step("copy-partial");
++    ok = std::fwrite(&footer, sizeof(footer), 1, to) == 1 && SyncStream(to);
++  }
++  int error = errno;
++  if (from) {
++    std::fclose(from);
++  }
++  if (to && std::fclose(to)) {
++    ok = false;
++    error = errno;
++  }
++  if (ok) {
++    Step("copy-written");
++    fs::rename(temp, copy, ec);
++    ok = !ec;
++    error = ec.value();
++  }
++  if (!ok) {
++    fs::remove(temp, ec);
++  }
++  errno = error;
++  return ok;
++}
++
++// Opens a copy positioned at its start, if its size and hash are right.
++FILE* OpenCopy(const fs::path& copy, Footer* footer) {
++  std::error_code ec;
++  uint64_t total = fs::file_size(copy, ec);
++  if (ec || total < sizeof(Footer)) {
++    return nullptr;
++  }
++  FILE* file = Open(copy, "rb");
++  if (!file) {
++    return nullptr;
++  }
++  uint64_t hash = 0;
++  bool ok = !std::fseek(file, -static_cast<long>(sizeof(Footer)), SEEK_END) &&
++            std::fread(footer, sizeof(Footer), 1, file) == 1 && footer->magic == kFooterMagic &&
++            footer->size == total - sizeof(Footer) && !std::fseek(file, 0, SEEK_SET) &&
++            CopyBytes(file, nullptr, footer->size, &hash) && hash == footer->hash &&
++            !std::fseek(file, 0, SEEK_SET);
++  if (!ok) {
++    std::fclose(file);
++    return nullptr;
++  }
++  return file;
++}
++
++bool CopyIsComplete(const fs::path& copy) {
++  Footer footer;
++  FILE* file = OpenCopy(copy, &footer);
++  if (file) {
++    std::fclose(file);
++  }
++  return file != nullptr;
++}
++
++// Creates a directory and makes the new names durable.
++bool MakeDirectories(const fs::path& path) {
++  std::error_code ec;
++  if (fs::is_directory(path, ec)) {
++    return true;
++  }
++  fs::path parent = path.parent_path();
++  if (parent.empty() || parent == path || !MakeDirectories(parent)) {
++    return false;
++  }
++  fs::create_directory(path, ec);
++  return !ec && SaveGuard::SyncDirectory(parent);
++}
++
++// Runs the syncs of closed files away from the closing thread. Never destroyed:
++// the app leaves by hard exit.
++struct Worker {
++  std::mutex mutex;
++  std::condition_variable wake;
++  std::deque<std::shared_ptr<SaveGuard>> queue;
++
++  Worker() {
++    std::thread([this] {
++      for (;;) {
++        std::shared_ptr<SaveGuard> guard;
++        {
++          std::unique_lock<std::mutex> lock(mutex);
++          wake.wait(lock, [this] { return !queue.empty(); });
++          guard = std::move(queue.front());
++          queue.pop_front();
++        }
++        guard->Drain();
++      }
++    }).detach();
++  }
++
++  void Post(std::shared_ptr<SaveGuard> guard) {
++    {
++      std::lock_guard<std::mutex> lock(mutex);
++      queue.push_back(std::move(guard));
++    }
++    wake.notify_one();
++  }
++};
++
++}  // namespace
++
++SaveGuard::SaveGuard(fs::path content_dir, fs::path guard_dir)
++    : content_dir_(std::move(content_dir)), guard_dir_(std::move(guard_dir)) {}
++
++std::shared_ptr<SaveGuard> SaveGuard::Create(fs::path content_dir, fs::path guard_dir) {
++  return std::shared_ptr<SaveGuard>(new SaveGuard(std::move(content_dir), std::move(guard_dir)));
++}
++
++std::shared_ptr<SaveGuard> SaveGuard::ForContent(const fs::path& content_dir) {
++  static std::mutex mutex;
++  static std::map<fs::path, std::weak_ptr<SaveGuard>> guards;
++  std::lock_guard<std::mutex> lock(mutex);
++  auto& slot = guards[content_dir];
++  auto guard = slot.lock();
++  if (!guard) {
++    fs::path type_dir = content_dir.parent_path();
++    guard = Create(content_dir, type_dir.parent_path() / "SaveGuard" / type_dir.filename() /
++                                    content_dir.filename());
++    slot = guard;
++  }
++  return guard;
++}
++
++void SaveGuard::SetLog(LogFn log) {
++  log_fn = log;
++}
++
++void SaveGuard::SetStepHook(StepFn hook) {
++  step_fn = hook;
++}
++
++bool SaveGuard::SyncDirectory(const fs::path& path) {
++#ifdef _WIN32
++  (void)path;
++  return true;
++#else
++  int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++  if (fd < 0) {
++    return false;
++  }
++  bool ok = fsync(fd) == 0;
++  close(fd);
++  return ok;
++#endif
++}
++
++std::string SaveGuard::Key(const fs::path& file) const {
++  std::string key = file.lexically_relative(content_dir_).generic_string();
++  if (key == "." || key == ".." || key.starts_with("../")) {
++    return {};
++  }
++  return key;
++}
++
++fs::path SaveGuard::CopyPath(const std::string& key) const {
++  return guard_dir_ / (key + kCopySuffix);
++}
++
++fs::path SaveGuard::MarkerPath(const std::string& key) const {
++  return guard_dir_ / (key + kMarkerSuffix);
++}
++
++bool SaveGuard::Arm(const std::string& key) {
++  fs::path marker = MarkerPath(key);
++  FILE* file = Open(marker, "wb");
++  if (!file) {
++    return false;
++  }
++  std::fclose(file);
++  if (!SyncDirectory(marker.parent_path())) {
++    std::error_code ec;
++    fs::remove(marker, ec);
++    return false;
++  }
++  Step("marker-created");
++  return true;
++}
++
++void SaveGuard::Disarm(const std::string& key) {
++  fs::path marker = MarkerPath(key);
++  std::error_code ec;
++  fs::remove(marker, ec);
++  if (ec || !SyncDirectory(marker.parent_path())) {
++    Log("could not clear the marker of " + key);
++  }
++  Step("marker-removed");
++}
++
++void SaveGuard::BeforeChange(const fs::path& file, const void* writer) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  DrainLocked();
++  std::string key = Key(file);
++  if (key.empty()) {
++    return;
++  }
++  auto it = sessions_.find(key);
++  if (it != sessions_.end() && (it->second.error == Result::kOk || !it->second.writers.empty())) {
++    // A write already under way: the copy from before it stays.
++    Session& session = it->second;
++    if (writer) {
++      session.writers.insert(writer);
++    }
++    if (session.has_copy && !session.armed) {
++      session.armed = Arm(key);
++    }
++    return;
++  }
++
++  Session session;
++  if (writer) {
++    session.writers.insert(writer);
++  }
++  std::error_code ec;
++  if (fs::exists(MarkerPath(key), ec) && CopyIsComplete(CopyPath(key))) {
++    // An earlier write failed. The file is suspect, the copy is not.
++    session.has_copy = session.armed = true;
++  } else {
++    fs::remove(MarkerPath(key), ec);
++    uint64_t size = fs::file_size(file, ec);
++    if (!ec && size) {
++      if (MakeDirectories(CopyPath(key).parent_path()) && MakeCopy(file, CopyPath(key))) {
++        Step("copy-renamed");
++        session.has_copy = session.armed = Arm(key);
++      }
++      if (!session.armed) {
++        Log("no copy kept of " + key + ": " + std::strerror(errno));
++      }
++    }
++  }
++  sessions_[key] = std::move(session);
++}
++
++void SaveGuard::ChangeFailed(const fs::path& file, bool disk_full) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto it = sessions_.find(Key(file));
++  if (it != sessions_.end()) {
++    it->second.error = disk_full ? Result::kDiskFull : Result::kFailed;
++    Log("writing " + it->first + " failed");
++  }
++}
++
++void SaveGuard::WriterClosed(const fs::path& file, const void* writer) {
++  std::string key = Key(file);
++  if (key.empty()) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(closed_mutex_);
++    closed_.emplace_back(std::move(key), writer);
++  }
++  static Worker* worker = new Worker();
++  worker->Post(shared_from_this());
++}
++
++void SaveGuard::Drain() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  DrainLocked();
++}
++
++void SaveGuard::DrainLocked() {
++  std::vector<std::pair<std::string, const void*>> closed;
++  {
++    std::lock_guard<std::mutex> lock(closed_mutex_);
++    closed.swap(closed_);
++  }
++  for (const auto& [key, writer] : closed) {
++    auto it = sessions_.find(key);
++    if (it == sessions_.end()) {
++      continue;
++    }
++    it->second.writers.erase(writer);
++    if (it->second.writers.empty() && CompleteLocked(key, it->second) == Result::kOk) {
++      sessions_.erase(it);
++    }
++  }
++}
++
++// Syncs the file and, if every write to it succeeded, clears the marker.
++SaveGuard::Result SaveGuard::CompleteLocked(const std::string& key, Session& session) {
++  if (session.error != Result::kOk) {
++    return session.error;
++  }
++  if (!SyncFile(content_dir_ / key)) {
++    session.error = errno == ENOSPC ? Result::kDiskFull : Result::kFailed;
++    Log("could not sync " + key + ": " + std::strerror(errno));
++    return session.error;
++  }
++  if (!session.has_copy) {
++    SyncDirectory((content_dir_ / key).parent_path());  // a new file's name
++  }
++  Step("file-synced");
++  if (session.armed) {
++    Disarm(key);
++    session.armed = false;
++  }
++  return Result::kOk;
++}
++
++SaveGuard::Result SaveGuard::FlushLocked(const std::string& key) {
++  auto it = sessions_.find(key);
++  if (it == sessions_.end()) {
++    return Result::kOk;
++  }
++  Result result = CompleteLocked(key, it->second);
++  if (result == Result::kOk && it->second.writers.empty()) {
++    sessions_.erase(it);
++  }
++  return result;
++}
++
++SaveGuard::Result SaveGuard::Flush(const fs::path& file) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  DrainLocked();
++  return FlushLocked(Key(file));
++}
++
++SaveGuard::Result SaveGuard::FlushAll() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  DrainLocked();
++  std::vector<std::string> keys;
++  for (const auto& session : sessions_) {
++    keys.push_back(session.first);
++  }
++  Result worst = Result::kOk;
++  for (const auto& key : keys) {
++    Result result = FlushLocked(key);
++    if (result != Result::kOk && worst != Result::kDiskFull) {
++      worst = result;
++    }
++  }
++  return worst;
++}
++
++void SaveGuard::Deleted(const fs::path& path) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  DrainLocked();
++  std::error_code ec;
++  if (path == content_dir_) {
++    sessions_.clear();
++    fs::remove_all(guard_dir_, ec);
++    SyncDirectory(guard_dir_.parent_path());
++    return;
++  }
++  std::string key = Key(path);
++  if (key.empty()) {
++    return;
++  }
++  std::string below = key + "/";
++  std::erase_if(sessions_, [&](const auto& session) {
++    return session.first == key || session.first.starts_with(below);
++  });
++  // Marker first: a copy without one is never put back.
++  fs::remove(MarkerPath(key), ec);
++  fs::remove(CopyPath(key), ec);
++  fs::remove_all(guard_dir_ / key, ec);
++  SyncDirectory(CopyPath(key).parent_path());
++}
++
++void SaveGuard::Recover() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  DrainLocked();
++  std::error_code ec;
++  std::vector<std::string> keys;
++  for (fs::recursive_directory_iterator it(guard_dir_, ec), end; !ec && it != end;
++       it.increment(ec)) {
++    std::string name = it->path().lexically_relative(guard_dir_).generic_string();
++    if (name.ends_with(kMarkerSuffix)) {
++      keys.push_back(name.substr(0, name.size() - std::strlen(kMarkerSuffix)));
++    }
++  }
++
++  for (const auto& key : keys) {
++    auto session = sessions_.find(key);
++    if (session != sessions_.end() && !session->second.writers.empty()) {
++      continue;
++    }
++    Footer footer;
++    FILE* from = OpenCopy(CopyPath(key), &footer);
++    if (!from) {
++      Log("the kept copy of " + key + " is incomplete, leaving the file as it is");
++      Disarm(key);
++      continue;
++    }
++    // The temporary file stays out of the content directory.
++    fs::path temp = CopyPath(key);
++    temp += ".restore";
++    temp += kTempSuffix;
++    fs::path target = content_dir_ / key;
++    FILE* to = Open(temp, "wb");
++    uint64_t hash = 0;
++    bool ok = to && CopyBytes(from, to, footer.size, &hash) && SyncStream(to);
++    std::fclose(from);
++    if (to && std::fclose(to)) {
++      ok = false;
++    }
++    if (ok) {
++      Step("restore-written");
++      MakeDirectories(target.parent_path());
++      fs::rename(temp, target, ec);
++      ok = !ec && SyncDirectory(target.parent_path());
++    }
++    if (!ok) {
++      // The marker stays, so the next open tries again.
++      Log("could not put back " + key + ": " + std::strerror(errno));
++      fs::remove(temp, ec);
++      continue;
++    }
++    Step("restore-renamed");
++    Log("the last write of " + key + " did not finish, put the previous save back");
++    Disarm(key);
++    sessions_.erase(key);
++  }
++}
++
++}  // namespace rex::filesystem
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 8da3ef3..31ea780 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -205,7 +205,13 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+     if (disposition == kDispositionState::Create) {
+       result = content_manager->CreateContent(root_name, xuid, content_data);
+       if (result == X_ERROR_SUCCESS) {
+-        content_manager->WriteContentHeaderFile(xuid, content_data);
++        result = content_manager->WriteContentHeaderFile(xuid, content_data);
++        if (result != X_ERROR_SUCCESS) {
++          // Take the new content away again, or a retry finds it half made.
++          content_manager->CloseContent(root_name);
++          content_manager->DeleteContent(xuid, content_data);
++          disposition = kDispositionState::Unknown;
++        }
+       }
+     } else if (disposition == kDispositionState::Open) {
+       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
+@@ -264,7 +270,7 @@ u32 XamContentOpenFile_entry(u32 user_index, mapped_string root_name, mapped_str
+ }
+ 
+ u32 XamContentFlush_entry(mapped_string root_name, mapped_void overlapped_ptr) {
+-  X_RESULT result = X_ERROR_SUCCESS;
++  X_RESULT result = REX_KERNEL_STATE()->content_manager()->FlushContent(root_name.value());
+   if (overlapped_ptr) {
+     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
+     return X_ERROR_IO_PENDING;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index cce4f65..1800d4c 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -398,11 +398,11 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
+   }
+ 
+   // Execute write.
++  uint32_t bytes_written = 0;
+   if (XSUCCEEDED(result)) {
+     // TODO(benvanik): async path.
+     if (true || file->is_synchronous()) {
+       // Synchronous request.
+-      uint32_t bytes_written = 0;
+       result = file->Write(buffer.guest_address(), buffer_length,
+                            byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
+                            &bytes_written, apc_context.guest_address());
+@@ -441,9 +441,10 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
+     }
+   }
+ 
++  // A failed write still reports the bytes that reached the file.
+   if (XFAILED(result) && io_status_block) {
+     io_status_block->status = result;
+-    io_status_block->information = 0;
++    io_status_block->information = bytes_written;
+   }
+ 
+   if (ev && signal_event) {
+@@ -598,7 +599,8 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
+ }
+ 
+ u32 NtFlushBuffersFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {
+-  auto result = X_STATUS_SUCCESS;
++  auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
++  X_STATUS result = file ? file->Flush() : X_STATUS_INVALID_HANDLE;
+ 
+   if (io_status_block_ptr) {
+     io_status_block_ptr->status = result;
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index dad438e..dbc18f9 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -19,6 +19,8 @@
+ #include <rex/filesystem.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/stfs_container_device.h>
++#include <rex/filesystem/save_guard.h>
++#include <rex/logging.h>
+ #include <rex/string.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/content_device.h>
+@@ -48,6 +50,14 @@ ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view
+   auto fs = kernel_state_->file_system();
+   auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_path_, package_path, false,
+                                                                   /*allow_share_delete=*/true);
++  if (data.content_type == XContentType::kSavedGame) {
++    rex::filesystem::SaveGuard::SetLog(
++        [](const std::string& message) { REXSYS_WARN("save guard: {}", message); });
++    auto guard = rex::filesystem::SaveGuard::ForContent(package_path);
++    // Before the device lists the files, undo a write that never finished.
++    guard->Recover();
++    device->set_save_guard(std::move(guard));
++  }
+   device->Initialize();
+   fs->RegisterDevice(std::move(device));
+   fs->RegisterSymbolicLink(root_name_ + ":", device_path_);
+@@ -208,17 +218,40 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
+     }
+   }
+ 
+-  rex::filesystem::CreateEmptyFile(header_path);
+-
+-  auto file = rex::filesystem::OpenFile(header_path, "wb");
++  // Written aside and renamed, so a header is never left half written.
++  auto temp_path = header_path;
++  temp_path += ".tmp";
++  auto file = rex::filesystem::OpenFile(temp_path, "wb");
+   if (!file) {
+-    return X_ERROR_FILE_NOT_FOUND;
++    return errno == ENOSPC ? X_ERROR_DISK_FULL : X_ERROR_ACCESS_DENIED;
+   }
+-  fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file);
+-  if (license_mask != 0) {
+-    fwrite(&license_mask, 1, sizeof(license_mask), file);
++  bool ok = fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file) ==
++            sizeof(XCONTENT_AGGREGATE_DATA);
++  if (ok && license_mask != 0) {
++    ok = fwrite(&license_mask, 1, sizeof(license_mask), file) == sizeof(license_mask);
++  }
++  ok = ok && fflush(file) == 0;
++  bool full = !ok && errno == ENOSPC;
++  if (fclose(file) != 0 && ok) {
++    ok = false;
++    full = errno == ENOSPC;
++  }
++  if (ok) {
++    auto handle = rex::filesystem::FileHandle::OpenExisting(
++        temp_path, rex::filesystem::FileAccess::kGenericWrite);
++    ok = handle && handle->Flush();
++    full = handle && handle->last_error() == rex::filesystem::FileError::kDiskFull;
++  }
++  std::error_code ec;
++  if (ok) {
++    std::filesystem::rename(temp_path, header_path, ec);
++    ok = !ec && rex::filesystem::SaveGuard::SyncDirectory(parent_path);
++  }
++  if (!ok) {
++    REXSYS_ERROR("Could not write content header {}", rex::path_to_utf8(header_path));
++    std::filesystem::remove(temp_path, ec);
++    return full ? X_ERROR_DISK_FULL : X_ERROR_WRITE_FAULT;
+   }
+-  fclose(file);
+   return X_ERROR_SUCCESS;
+ }
+ 
+@@ -268,9 +301,12 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
+   if (std::filesystem::exists(package_path)) {
+     return X_ERROR_ALREADY_EXISTS;
+   }
++  // Copies left from an earlier content of this name must not return.
++  rex::filesystem::SaveGuard::ForContent(package_path)->Deleted(package_path);
+   if (!std::filesystem::create_directories(package_path)) {
+     return X_ERROR_ACCESS_DENIED;
+   }
++  rex::filesystem::SaveGuard::SyncDirectory(package_path.parent_path());
+   auto package = ResolvePackage(root_name, xuid, data);
+   assert_not_null(package);
+ 
+@@ -329,6 +365,52 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
+   return X_ERROR_SUCCESS;
+ }
+ 
++X_RESULT ContentManager::FlushContent(const std::string_view root_name) {
++  std::filesystem::path package_path;
++  bool saved_game = false;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    auto it = open_packages_.find(string::string_key_case(root_name));
++    if (it == open_packages_.end()) {
++      return X_ERROR_FILE_NOT_FOUND;
++    }
++    package_path = it->second->package_path();
++    saved_game = it->second->GetPackageContentData().content_type == XContentType::kSavedGame;
++  }
++
++  // Every file, not only the open ones: closed ones are cheap to sync again.
++  std::error_code ec;
++  for (std::filesystem::recursive_directory_iterator it(package_path, ec), end; !ec && it != end;
++       it.increment(ec)) {
++    if (it->is_directory(ec)) {
++      rex::filesystem::SaveGuard::SyncDirectory(it->path());
++      continue;
++    }
++    auto handle = rex::filesystem::FileHandle::OpenExisting(
++        it->path(), rex::filesystem::FileAccess::kGenericWrite);
++    if (!handle || !handle->Flush()) {
++      REXSYS_ERROR("Could not flush {}", rex::path_to_utf8(it->path()));
++      bool full = handle && handle->last_error() == rex::filesystem::FileError::kDiskFull;
++      return full ? X_ERROR_DISK_FULL : X_ERROR_WRITE_FAULT;
++    }
++  }
++  if (ec || !rex::filesystem::SaveGuard::SyncDirectory(package_path)) {
++    return X_ERROR_WRITE_FAULT;
++  }
++  if (saved_game) {
++    // Also reports a write that failed earlier and was never redone.
++    switch (rex::filesystem::SaveGuard::ForContent(package_path)->FlushAll()) {
++      case rex::filesystem::SaveGuard::Result::kDiskFull:
++        return X_ERROR_DISK_FULL;
++      case rex::filesystem::SaveGuard::Result::kFailed:
++        return X_ERROR_WRITE_FAULT;
++      default:
++        break;
++    }
++  }
++  return X_ERROR_SUCCESS;
++}
++
+ X_RESULT ContentManager::GetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                              std::vector<uint8_t>* buffer) {
+   auto global_lock = global_critical_region_.Acquire();
+@@ -356,9 +438,12 @@ X_RESULT ContentManager::SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGRE
+   if (std::filesystem::exists(package_path)) {
+     auto thumb_path = package_path / kThumbnailFileName;
+     auto file = rex::filesystem::OpenFile(thumb_path, "wb");
+-    fwrite(buffer.data(), 1, buffer.size(), file);
+-    fclose(file);
+-    return X_ERROR_SUCCESS;
++    if (!file) {
++      return X_ERROR_ACCESS_DENIED;
++    }
++    bool ok = fwrite(buffer.data(), 1, buffer.size(), file) == buffer.size();
++    ok = fclose(file) == 0 && ok;
++    return ok ? X_ERROR_SUCCESS : X_ERROR_WRITE_FAULT;
+   } else {
+     return X_ERROR_FILE_NOT_FOUND;
+   }
+@@ -374,6 +459,7 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
+ 
+   auto package_path = ResolvePackagePath(xuid, data);
+   std::error_code ec;
++  rex::filesystem::SaveGuard::ForContent(package_path)->Deleted(package_path);
+   auto dir_removed = std::filesystem::remove_all(package_path, ec);
+   if (ec ||
+       std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
+@@ -427,6 +513,7 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+       ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
+ 
+   std::error_code ec;
++  rex::filesystem::SaveGuard::ForContent(package_path)->Deleted(package_path);
+   auto dir_removed = std::filesystem::remove_all(package_path, ec);
+   if (ec ||
+       std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
+diff --git a/src/system/xfile.cpp b/src/system/xfile.cpp
+index 4179e8b..b7a5d31 100644
+--- a/src/system/xfile.cpp
++++ b/src/system/xfile.cpp
+@@ -290,6 +290,11 @@ X_STATUS XFile::SetLength(size_t length) {
+   return file_->SetLength(length);
+ }
+ 
++X_STATUS XFile::Flush() {
++  std::lock_guard<std::mutex> lock(file_lock_);
++  return file_->Flush();
++}
++
+ X_STATUS XFile::Rename(const std::filesystem::path& file_path) {
+   std::lock_guard<std::mutex> lock(file_lock_);
+   return entry()->Rename(file_path);

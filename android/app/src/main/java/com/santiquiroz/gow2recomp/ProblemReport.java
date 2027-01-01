@@ -11,6 +11,8 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.santiquiroz.gow2recomp.setup.ByteSize;
@@ -22,9 +24,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * Report a problem: shares the last log with the phone's details, or opens the project's report page with
- * them and the important lines of the log filled in. Nothing leaves the phone until the player sends it
- * from the app they choose.
+ * Report a problem: shares the whole last log with the phone's details, or opens the project's report page.
+ * The page's address can carry the details and the important lines of the log, which gives them to GitHub,
+ * so the player sees that text first and chooses.
  */
 final class ProblemReport {
     private static final String TAG = "ProblemReport";
@@ -37,7 +39,7 @@ final class ProblemReport {
                 .setTitle(R.string.report_title)
                 .setMessage(R.string.report_explanation)
                 .setPositiveButton(R.string.launch_share_log, (dialog, which) -> shareLog(activity, dataDir))
-                .setNeutralButton(R.string.report_open_page, (dialog, which) -> openPage(activity, dataDir))
+                .setNeutralButton(R.string.report_open_page, (dialog, which) -> previewPage(activity, dataDir))
                 .setNegativeButton(R.string.report_cancel, null)
                 .show();
     }
@@ -52,7 +54,7 @@ final class ProblemReport {
             Uri uri = LastLogProvider.uriFor(activity, log);
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType("text/plain");
-            send.putExtra(Intent.EXTRA_SUBJECT, "Gears of War 2 Android " + BuildConfig.VERSION_NAME);
+            send.putExtra(Intent.EXTRA_SUBJECT, "G2 Native " + BuildConfig.VERSION_NAME);
             send.putExtra(Intent.EXTRA_TEXT, text(activity, dataDir));
             send.putExtra(Intent.EXTRA_STREAM, uri);
             send.setClipData(ClipData.newRawUri(log.getName(), uri));
@@ -64,16 +66,36 @@ final class ProblemReport {
         }
     }
 
-    private static void openPage(Activity activity, File dataDir) {
+    private static void previewPage(Activity activity, File dataDir) {
         LogExcerpt log = new LogExcerpt();
         try {
             log = LogExcerpt.of(LastLogProvider.newest(dataDir));
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "could not read the last log", e);
         }
-        Uri page = Uri.parse(ReportLink.of(ReportText.withLog(text(activity, dataDir), log, ReportLink::fits)));
+        // The preview and the link are made from this one string.
+        String body = ReportText.withLog(text(activity, dataDir), log, ReportLink::fits);
+        TextView preview = new TextView(activity);
+        preview.setText(body);
+        preview.setTextIsSelectable(true);
+        int edge = Math.round(20 * activity.getResources().getDisplayMetrics().density);
+        preview.setPadding(edge, edge / 2, edge, edge / 2);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(preview);
+        new AlertDialog.Builder(activity)
+                .setTitle(R.string.report_preview_title)
+                .setView(scroll)
+                .setPositiveButton(R.string.report_open_filled,
+                        (dialog, which) -> openPage(activity, ReportLink.of(body)))
+                .setNeutralButton(R.string.report_open_empty,
+                        (dialog, which) -> openPage(activity, ReportLink.page()))
+                .setNegativeButton(R.string.report_cancel, null)
+                .show();
+    }
+
+    private static void openPage(Activity activity, String address) {
         try {
-            activity.startActivity(new Intent(Intent.ACTION_VIEW, page));
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)));
         } catch (RuntimeException e) {
             Log.w(TAG, "no browser for the report page", e);
             tell(activity, ReportLink.page());

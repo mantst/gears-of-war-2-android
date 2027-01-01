@@ -4,6 +4,7 @@
 // (gow2_test_input.h): gow2_test_input drives user 0, _p2.._p4 drive users 1..3.
 
 #include "gow2_test_input.h"
+#include "gow2_test_switches.h"
 
 #include <chrono>
 #include <cstdint>
@@ -104,6 +105,7 @@ void ApplyForFile(uint8_t* base, uint32_t user_index, uint32_t state_addr, uint3
 }  // namespace
 
 bool test_input::CurrentPad(PadState* out) {
+  if (!kTestSwitches) return false;
   const std::string path = REXCVAR_GET(gow2_test_input);
   if (path.empty()) return false;
   PadFile& file = TheFile();
@@ -115,7 +117,7 @@ bool test_input::CurrentPad(PadState* out) {
 }
 
 void ApplyTestInput(uint8_t* base, uint32_t user_index, uint32_t state_addr, uint32_t* result) {
-  if (HostUiOpen()) return;
+  if (!kTestSwitches || HostUiOpen()) return;
   if (user_index == 0) {
     const std::string path = REXCVAR_GET(gow2_test_input);
     if (path.empty()) return;

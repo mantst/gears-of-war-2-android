@@ -1,0 +1,15 @@
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 7bcfda6..ece03d0 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -1489,7 +1489,9 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
+ 
+   if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
+     using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
+-    if (render_target_cache_.depth_float24_convert_in_pixel_shader() &&
++    // Float24 depth is kept at half its value on the host. The viewport does that for interpolated depth, but it doesn't
++    // reach depth written by the shader itself, which has to be converted there.
++    if ((render_target_cache_.depth_float24_convert_in_pixel_shader() || shader.writes_depth()) &&
+         normalized_depth_control.z_enable &&
+         regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
+       // For host D32 depth, emulate guest D24FS8 float24 depth behavior.

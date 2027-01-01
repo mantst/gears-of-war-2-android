@@ -1,0 +1,114 @@
+diff --git a/src/graphics/vulkan/host_ao_shaders.h b/src/graphics/vulkan/host_ao_shaders.h
+index 9d1ed1d..a3fa5b9 100644
+--- a/src/graphics/vulkan/host_ao_shaders.h
++++ b/src/graphics/vulkan/host_ao_shaders.h
+@@ -291,6 +291,7 @@ void main() {
+     mat2 disk = turnedDisk(dst);
+     float sum = 0.0;
+ 
++#ifndef CONTACT_ONLY
+     for (int i = 0; i < taps; ++i) {
+         ivec2 halfOffset = ivec2(round(disk * kDisk[i] * radiusPixels * 0.5));
+ 
+@@ -343,10 +344,56 @@ void main() {
+         sum += hemisphere * radial * radial;
+     }
+ 
++#endif
+     float darkness = min(
+         sum * (pc.shading.x / float(taps)) * fade,
+         pc.shading.y);
+ 
++#ifdef CONTACT_LEVEL
++    // A soft contact lobe over upward-facing receivers. View Y is down.
++    // Probe a short fan above the receiver. Reject detached surfaces
++    // by their height and separation in the local tangent plane.
++    float ground = smoothstep(0.45, 0.88, -normal.y);
++    float reach = 1.0 - smoothstep(350.0, 850.0, z);
++#if CONTACT_LEVEL == 1
++    const int probes = 4;
++    const float span = 15.0;
++    const float strength = 0.38;
++#else
++    const int probes = 12;
++    const float span = 30.0;
++    const float strength = 0.53;
++    reach = 1.0 - smoothstep(650.0, 1350.0, z);
++#endif
++    float coverage = 0.0;
++    if (ground * reach > 0.0) {
++        vec2 scale = min(vec2(82.0), span * q / invFocal);
++        for (int j = 0; j < probes; ++j) {
++            // Fixed pattern, shared by every frame. Stagger within
++            // the existing blur footprint to soften narrow contacts.
++            float a = (float(j) + 0.5) / float(probes);
++            float b = fract(float(j) * 0.618034 + 0.2);
++            vec2 dir = vec2((b - 0.5) * 1.3, -0.15 - 0.85 * a);
++            dir.x += (float(kOrder[(dst.y & 3)*4 + (dst.x & 3)]) - 7.5) * 0.04;
++            ivec2 off = ivec2(round(dir * scale * 0.5)) * 2;
++            ivec2 pos = p + off;
++            if (any(lessThan(pos, ivec2(0))) || any(greaterThanEqual(pos, ivec2(pc.image.xy)))) continue;
++            float oq = texelFetch(halfDepth, pos / 2, 0).r;
++            if (oq <= 0.0) continue;
++            float oz = 1.0 / oq;
++            vec3 diff = ray * (oz - z);
++            diff.xy += vec2(off) * invFocal * oz;
++            float h = dot(normal, diff);
++            float dist = length(diff - normal * h);
++            coverage += smoothstep(1.0, 4.0, h) * (1.0 - smoothstep(16.0, 28.0, h))
++                      * (1.0 - smoothstep(0.22 * span, span, dist));
++        }
++    }
++    float contact = coverage * (strength / float(probes)) * ground * reach * fade;
++    darkness = min(pc.shading.y, darkness + (1.0 - darkness) * contact);
++#endif
++
++
+     imageStore(rawAO, dst, vec4(darkness, q * 256.0, slope));
+ }
+ )";
+diff --git a/src/graphics/vulkan/host_ao_vulkan.inc b/src/graphics/vulkan/host_ao_vulkan.inc
+index 336f9cb..04bf987 100644
+--- a/src/graphics/vulkan/host_ao_vulkan.inc
++++ b/src/graphics/vulkan/host_ao_vulkan.inc
+@@ -94,12 +94,29 @@ bool VulkanCommandProcessor::InitializeHostAo() {
+   HostAo& ao = g_host_ao;
+   if (ao.tried) return ao.usable;
+   ao.tried = true;
++  std::string defines;
+ #if REX_PLATFORM_ANDROID
+-  ao.medium = rex::cvar::GetFlagByName("gow2_gfx_ambient_occlusion") == "medium";
++  // Mirror the saved restart tuples in gow2_shadow_budget.h.
++  auto flag = [](const char* name) { return rex::cvar::GetFlagByName(name); };
++  auto quality = flag("gow2_gfx_ambient_occlusion");
++  ao.medium = quality == "medium";
++  if (flag("gow2_gfx_dynamic_shadows") == "on" &&
++      flag("gow2_gfx_light_environment_shadows") == "on") {
++    auto size = flag("gow2_gfx_max_shadow_resolution");
++    auto density = flag("gow2_gfx_shadow_texels_per_pixel");
++    auto bias = flag("gow2_gfx_shadow_filter_quality_bias");
++    if (size == "256" && density == "0.5" && bias == "-1") defines = "#define CONTACT_LEVEL 1\n";
++    if (size == "512" && density == "1" && bias == "0") defines = "#define CONTACT_LEVEL 2\n";
++    if (!defines.empty() && quality == "off") {
++      ao.medium = true;
++      defines += "#define CONTACT_ONLY\n";
++    }
++  }
+ #endif
++  if (ao.medium) defines += "#define GOW2_MEDIUM\n";
+   auto variant = [&](const char* shader) {
+     std::string src(shader);
+-    src.insert(src.find('\n') + 1, "#define GOW2_MEDIUM\n");
++    src.insert(src.find('\n') + 1, defines);
+     return src;
+   };
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+@@ -143,7 +160,7 @@ bool VulkanCommandProcessor::InitializeHostAo() {
+       return failed("no pipeline layout");
+     }
+     if (step == HostAo::kApplyStep) break;
+-    if (ao.medium && step != HostAo::kDepthStep) {
++    if ((ao.medium && step != HostAo::kDepthStep) || (!defines.empty() && step == HostAo::kMainStep)) {
+       if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, variant(sources[step]), spirv, error)) return failed(error);
+     } else if (!CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, sources[step], spirv, error)) return failed(error);
+     ao.compute[step] =

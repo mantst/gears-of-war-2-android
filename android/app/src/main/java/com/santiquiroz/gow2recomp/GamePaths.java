@@ -5,6 +5,7 @@ package com.santiquiroz.gow2recomp;
 import android.content.Context;
 
 import com.santiquiroz.gow2recomp.setup.GameFolder;
+import com.santiquiroz.gow2recomp.setup.GameInstaller;
 
 import java.io.File;
 
@@ -44,6 +45,8 @@ final class GamePaths {
     }
 
     boolean isGameInstalled() {
-        return GameFolder.containsMainExecutable(gameDir().list());
+        File gameDir = gameDir();
+        GameInstaller.recoverPrevious(gameDir);
+        return GameFolder.containsMainExecutable(gameDir.list());
     }
 }

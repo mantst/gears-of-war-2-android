@@ -8,6 +8,7 @@
 // S2b+c: with gow2_native_frontend_suppress, the state, constant and shader packets the same call wrote before the
 // DRAW_INDX become NOPs too (PlanSuppression), and the snapshot carries the shaders and the remaining groups.
 
+#include "gow2_hidden_objects.h"
 #include "gow2_native_frontend_snapshot.h"
 
 #include <bit>
@@ -614,6 +615,8 @@ void OnDrawUntimed(uint8_t* base, uint32_t device, uint32_t before, DrawFunction
   } else {
     std::memset(&state, 0, sizeof(state));
   }
+  state.reserved = hidden_objects::g_drawn_view;
+  hidden_objects::g_view_was_drawn = true;
   state.magic = kSnapshotMagic;
   state.size = uint32_t(sizeof(NativeDrawSnapshot));
   ReadDwords(base, device + kDevSurf, state.surf, 6);

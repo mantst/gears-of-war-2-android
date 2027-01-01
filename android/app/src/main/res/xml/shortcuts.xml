@@ -6,7 +6,7 @@
         android:shortcutShortLabel="@string/launch_title">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="io.github.mantst.gow2"
+            android:targetPackage="io.github.mantst.g2native"
             android:targetClass="com.santiquiroz.gow2recomp.Gow2Activity">
             <extra android:name="com.santiquiroz.gow2recomp.extra.LAUNCH_OPTIONS" android:value="true" />
         </intent>

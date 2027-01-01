@@ -13,6 +13,7 @@
 #include "gow2_dev_commands.h"
 #include "gow2_guest.h"
 #include "gow2_host_ui.h"
+#include "gow2_test_switches.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -233,7 +234,7 @@ gyro::LookAxes TakeGyroLookAxes(double delta_time, const uint8_t* base) {
   }
   gyro::GyroAngles real{pad.up + phone.up, pad.right + phone.right};
   double injected = 0;
-  const double test_deg = REXCVAR_GET(gow2_gyro_test_yaw_deg);
+  const double test_deg = kTestSwitches ? REXCVAR_GET(gow2_gyro_test_yaw_deg) : 0.0;
   if (test_deg != 0) {
     injected = test_deg * kPi / 180.0;
     (void)rex::cvar::SetFlagByName("gow2_gyro_test_yaw_deg", "0");

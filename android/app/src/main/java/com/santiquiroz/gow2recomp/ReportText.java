@@ -19,8 +19,8 @@ final class ReportText {
                 + "Chip: " + known(chip) + "\n"
                 + "Memory: " + known(memory) + "\n"
                 + "Android: " + known(android) + "\n"
-                + "GPU driver: " + known(gpuDriver) + "\n"
-                + "GPU in the last log: " + known(lastUsedDriver) + "\n"
+                + "GPU driver: " + Redaction.of(known(gpuDriver)) + "\n"
+                + "GPU in the last log: " + Redaction.of(known(lastUsedDriver)) + "\n"
                 + "Settings: " + known(settings) + "\n"
                 + "Last time the app closed: " + known(lastExit) + "\n";
     }

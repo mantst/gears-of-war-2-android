@@ -19,7 +19,7 @@ import java.util.regex.Pattern;
 
 /**
  * The lines of a game log that a public report needs: its errors and how it ended. Lines about the
- * network or the player's profile are left out.
+ * network, the player's profile or the phone's identity are left out; {@link Redaction} blanks the rest.
  */
 final class LogExcerpt {
     private static final int MAX_ERRORS = 5;
@@ -29,8 +29,12 @@ final class LogExcerpt {
     private static final Pattern LINE = Pattern.compile(
             "\\[\\S+ (\\d\\d:\\d\\d:\\d\\d)\\S*\\] \\[(\\w+)\\] \\[(\\w+)\\] \\[t\\d+\\] (.*)");
     private static final Pattern PRIVATE = Pattern.compile(
-            "(?i)PCOPTIONS set|user_?name|net|peer|host|upnp|gamertag|xuid|player|address|(\\d{1,3}\\.){3}\\d{1,3}"
-                    + "|([0-9a-f]{1,4}:){3,}|::[0-9a-f]");
+            "(?i)PCOPTIONS set|user[_ ]?name|nick_?name|account_?name|net|peer|host|upnp|gamertag|xuid|player|address"
+                    + "|wi-?fi|wlan|ssid|\\bserial(no|[_ ]?number)?\\b|android_?id|\\bimei\\b"
+                    // IPv4, IPv6 and hardware addresses. A "::" with no digit, or inside a C++ name, is not one.
+                    + "|(\\d{1,3}\\.){3}\\d{1,3}|([0-9a-f]{1,4}:){3,}|([0-9a-f]{2}-){5}[0-9a-f]{2}"
+                    + "|(?<!\\w)(?=[a-f:]*\\d)[0-9a-f]{1,4}(:[0-9a-f]{1,4})*::(?!\\w)"
+                    + "|(?<!\\w)(?=[a-f:]*\\d)([0-9a-f]{1,4}(:[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?!\\w)");
 
     // Every start of the game writes these; the link to the report has room for few lines.
     private static final Pattern NOISE = Pattern.compile("SCRIPTPATCH |WIDESCREEN |PCOPTIONS shortcut |NATIVE[A-Z]+ "
@@ -61,8 +65,8 @@ final class LogExcerpt {
                 || NOISE.matcher(parts.group(4)).lookingAt()) {
             return;
         }
-        String text = parts.group(4).length() <= MAX_LINE
-                ? parts.group(4) : parts.group(4).substring(0, MAX_LINE) + "...";
+        String safe = Redaction.of(parts.group(4));
+        String text = safe.length() <= MAX_LINE ? safe : safe.substring(0, MAX_LINE) + "...";
         String level = parts.group(2);
         if ((level.equals("error") || level.equals("critical")) && errors.size() < MAX_ERRORS) {
             errors.add(level + " " + parts.group(3) + ": " + text);

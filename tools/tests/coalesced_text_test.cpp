@@ -173,24 +173,35 @@ void TestGraphicsQuality() {
     const auto found = values.find(std::string(id));
     return found == values.end() ? std::string("auto") : found->second;
   };
-  Expect(quality::Settings().size() == 24, "quality metadata includes 24 retail keys");
+  Expect(quality::Settings().size() == 23, "quality metadata includes 23 retail keys");
   Expect(quality::Compose(false, read, "").empty(), "PC auto leaves every retail value unchanged");
   Expect(quality::Compose(true, read, "") == quality::Pairs{{"LightEnvironmentShadows", "0"}},
          "Android auto disables only object shadows");
   Expect(quality::DetectPreset(read) == "high", "PC default is retail high");
   Expect(quality::DetectPreset(read, true) == "custom", "Android default is distinct from high");
   values["gow2_gfx_light_environment_shadows"] = "on";
-  values["gow2_gfx_bloom"] = "off";
-  Expect(quality::Compose(true, read, "") == quality::Pairs{{"LightEnvironmentShadows", "1"}, {"Bloom", "0"}},
+  values["gow2_gfx_lens_flares"] = "off";
+  values["gow2_gfx_bloom"] = values["gow2_gfx_depth_of_field"] = values["gow2_gfx_distortion"] = "off";  // switched while playing, not here
+  Expect(quality::Compose(true, read, "") == quality::Pairs{{"LightEnvironmentShadows", "1"}, {"LensFlares", "0"}},
          "explicit rows override platform defaults with shortest booleans");
   const auto raw = quality::Compose(true, read,
-      " bloom = True ; LIGHTENVIRONMENTSHADOWS=False; Bloom=off;Invalid; =3;UseVsync=TRUE");
-  Expect(raw == quality::Pairs{{"LightEnvironmentShadows", "0"}, {"Bloom", "0"}, {"UseVsync", "1"}},
+      " Bloom = True ; LIGHTENVIRONMENTSHADOWS=False; Bloom=off;Invalid; =3;UseVsync=TRUE");
+  Expect(raw == quality::Pairs{{"LightEnvironmentShadows", "0"}, {"LensFlares", "0"}, {"Bloom", "0"}, {"UseVsync", "1"}},
          "raw overrides explicit rows case insensitively and last pair wins");
+  {
+    std::unordered_map<std::string, std::string> low{{"gow2_gfx_motion_blur", "low"}, {"gow2_gfx_depth_of_field", "low"},
+                                                     {"gow2_gfx_lens_flares", "low"}};
+    const auto read_low = [&](std::string_view id) {
+      const auto found = low.find(std::string(id));
+      return found == low.end() ? std::string("auto") : found->second;
+    };
+    Expect(quality::Compose(false, read_low, "") == quality::Pairs{{"MotionBlur", "1"}},
+           "low motion blur is on for the engine, low where there is no such level is ignored");
+  }
   Expect(quality::EngineValue("bEnableVSMShadows", "False") == "0",
          "raw boolean keys outside menu use shortest false value");
   Expect(quality::EngineValue("OtherKey", "True") == "True", "unknown raw keys stay verbatim");
-  values["gow2_gfx_bloom"] = "invalid";
+  values["gow2_gfx_lens_flares"] = "invalid";
   Expect(quality::Compose(false, read, "") == quality::Pairs{{"LightEnvironmentShadows", "1"}},
          "invalid fixed-choice rows are ignored");
   for (std::string_view preset : {"low", "medium", "high"}) {
@@ -202,7 +213,9 @@ void TestGraphicsQuality() {
     }
     Expect(quality::DetectPreset(read) == preset, "preset detection round trips explicit rows");
     const auto composed = quality::Compose(true, read, "");
-    Expect(composed.size() == quality::Settings().size(), "preset explicitly sets all quality keys");
+    const auto live = std::count_if(quality::Settings().begin(), quality::Settings().end(),
+                                    [](const auto& setting) { return quality::IsLive(setting.key); });
+    Expect(live == 3 && composed.size() == quality::Settings().size() - size_t(live), "preset explicitly sets all quality keys that are not live");
     if (preset == "high")
       Expect(composed.front().second == "1", "high overrides Android object-shadow workaround");
     values["gow2_gfx_motion_blur"] = "auto";

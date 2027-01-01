@@ -17,7 +17,9 @@ public class SafeLaunchTest {
                 "--vulkan_sparse_shared_memory=false",
                 "--resolution_scale=1",
                 "--present_effect=bilinear",
-                "--gow2_gfx_light_environment_shadows=off"
+                "--gow2_gfx_light_environment_shadows=off",
+                "--vulkan_shader_storage_skip=true",
+                "--store_shaders=false"
         }, flags);
     }
 
@@ -31,6 +33,8 @@ public class SafeLaunchTest {
             assertFalse(arg.contains("resolution_scale"));
             assertFalse(arg.contains("present_effect"));
             assertFalse(arg.contains("gow2_gfx_light_environment_shadows"));
+            assertFalse(arg.contains("shader_storage_skip"));
+            assertFalse(arg.contains("store_shaders"));
         }
     }
 

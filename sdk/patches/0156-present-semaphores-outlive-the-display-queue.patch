@@ -1,0 +1,154 @@
+diff --git a/include/rex/ui/vulkan/functions/device_1_0.inc b/include/rex/ui/vulkan/functions/device_1_0.inc
+index 1f87962..a2062f7 100644
+--- a/include/rex/ui/vulkan/functions/device_1_0.inc
++++ b/include/rex/ui/vulkan/functions/device_1_0.inc
+@@ -80,6 +80,7 @@ XE_UI_VULKAN_FUNCTION(vkResetDescriptorPool)
+ XE_UI_VULKAN_FUNCTION(vkResetFences)
+ XE_UI_VULKAN_FUNCTION(vkQueueBindSparse)
+ XE_UI_VULKAN_FUNCTION(vkQueueSubmit)
++XE_UI_VULKAN_FUNCTION(vkQueueWaitIdle)
+ XE_UI_VULKAN_FUNCTION(vkUnmapMemory)
+ XE_UI_VULKAN_FUNCTION(vkUpdateDescriptorSets)
+ XE_UI_VULKAN_FUNCTION(vkWaitForFences)
+diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+index 7321221..4d23506 100644
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -360,13 +360,18 @@ class VulkanPresenter final : public Presenter {
+         VkFormat& image_format_out, VkExtent2D& image_extent_out, bool& is_fifo_out,
+         bool& ui_surface_unusable_out);
+ 
+-    // Destroys the swapchain and its derivatives, nulls `swapchain` and returns
+-    // the original swapchain object, if it existed, for use as oldSwapchain if
+-    // needed and for destruction.
++    // Waits for paint submissions and the present queue, destroys the previous
++    // retired present semaphores and the current swapchain's framebuffers,
++    // moves the current swapchain's present semaphores to
++    // retired_present_semaphores (or destroys them if never presented), nulls
++    // `swapchain` and returns the original swapchain object, if it existed,
++    // for use as oldSwapchain if needed and for destruction.
+     VkSwapchainKHR PrepareForSwapchainRetirement();
+-    // Destroys a swapchain returned by PrepareForSwapchainRetirement (if not null), then the
+-    // present semaphores of the retired swapchains, which its presents may have waited on.
++    // Destroys a swapchain returned by PrepareForSwapchainRetirement (if not null).
+     void DestroyRetiredSwapchain(VkSwapchainKHR old_swapchain);
++    // Destroys retired_present_semaphores after the present queue is idle for
++    // them (at the next retirement or during final shutdown).
++    void DestroyRetiredPresentSemaphores();
+     // May be called from the destructor of the presenter.
+     void DestroySwapchainAndVulkanSurface();
+ 
+@@ -422,6 +427,8 @@ class VulkanPresenter final : public Presenter {
+     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+     VkExtent2D swapchain_extent = {};
+     bool swapchain_is_fifo = false;
++    bool swapchain_presented = false;
++    bool present_queue_wait_idle_error_logged = false;
+     std::vector<VkImage> swapchain_images;
+     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
+     // Signaled by the paint submission, awaited by the present of the same swapchain image. One
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index b0c8655..8acde6a 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -242,16 +242,10 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
+ }
+ 
+ VulkanPresenter::~VulkanPresenter() {
+-  // Destroy the swapchain after its images are not used for drawing anymore.
+-  // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
+-  // fence clearly indicating when it's safe to destroy a swapchain, so we
+-  // assume that its lifetime is tracked internally in the WSI. This is also
+-  // done before destroying the semaphore awaited by vkQueuePresentKHR, hoping
+-  // that it will prevent the destruction during the semaphore wait in
+-  // vkQueuePresentKHR execution (or between the vkQueueSubmit semaphore signal
+-  // and the vkQueuePresentKHR semaphore wait).
+-  // This will await completion of all paint submissions also.
++  // Wait for all paint submissions and the present queue, then destroy the
++  // swapchain, the surface, and any remaining retired present semaphores.
+   paint_context_.DestroySwapchainAndVulkanSurface();
++  paint_context_.DestroyRetiredPresentSemaphores();
+ 
+   // Await completion of the usage of everything before destroying anything
+   // (paint submission completion already awaited).
+@@ -1499,21 +1493,47 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+ }
+ 
+ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
++  const VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
+   if (swapchain != VK_NULL_HANDLE) {
+     submission_tracker.AwaitAllSubmissionsCompletion();
++    if (swapchain_presented && present_queue_family != UINT32_MAX) {
++      // vkQueuePresentKHR waits on present semaphores without a fence, so wait
++      // for the present queue to drain before retiring the swapchain.
++      VkResult wait_idle_result;
++      {
++        const VulkanDevice::Queue::Acquisition queue_acquisition =
++            vulkan_device->AcquireQueue(present_queue_family, 0);
++        wait_idle_result = dfn.vkQueueWaitIdle(queue_acquisition.queue());
++      }
++      if (wait_idle_result != VK_SUCCESS && !present_queue_wait_idle_error_logged) {
++        present_queue_wait_idle_error_logged = true;
++        REXLOG_ERROR("VulkanPresenter: vkQueueWaitIdle on present queue failed with VkResult {}",
++                     int32_t(wait_idle_result));
++      }
++      // Destroy the previous retired swapchain's present semaphores after the
++      // present queue is idle.
++      DestroyRetiredPresentSemaphores();
++    }
+   }
+-  const VulkanDevice::Functions& dfn = vulkan_device->functions();
+-  const VkDevice device = vulkan_device->device();
+   for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
+     dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
+     dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
+   }
+   swapchain_framebuffers.clear();
+-  // A present of the retired swapchain may still wait on these: destroyed with the swapchain.
+-  retired_present_semaphores.insert(retired_present_semaphores.end(),
+-                                    swapchain_present_semaphores.begin(),
+-                                    swapchain_present_semaphores.end());
++  if (swapchain_presented) {
++    // Keep the retired swapchain's present semaphores alive until the next
++    // retirement (after its queue wait) or final shutdown.
++    retired_present_semaphores.insert(retired_present_semaphores.end(),
++                                      swapchain_present_semaphores.begin(),
++                                      swapchain_present_semaphores.end());
++  } else {
++    for (VkSemaphore semaphore : swapchain_present_semaphores) {
++      dfn.vkDestroySemaphore(device, semaphore, nullptr);
++    }
++  }
+   swapchain_present_semaphores.clear();
++  swapchain_presented = false;
+   swapchain_images.clear();
+   swapchain_extent.width = 0;
+   swapchain_extent.height = 0;
+@@ -1524,11 +1544,15 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+ }
+ 
+ void VulkanPresenter::PaintContext::DestroyRetiredSwapchain(VkSwapchainKHR old_swapchain) {
+-  const VulkanDevice::Functions& dfn = vulkan_device->functions();
+-  const VkDevice device = vulkan_device->device();
+   if (old_swapchain != VK_NULL_HANDLE) {
+-    dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
++    vulkan_device->functions().vkDestroySwapchainKHR(vulkan_device->device(), old_swapchain,
++                                                     nullptr);
+   }
++}
++
++void VulkanPresenter::PaintContext::DestroyRetiredPresentSemaphores() {
++  const VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
+   for (VkSemaphore semaphore : retired_present_semaphores) {
+     dfn.vkDestroySemaphore(device, semaphore, nullptr);
+   }
+@@ -2379,6 +2403,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+   }
++  paint_context_.swapchain_presented = true;
+   switch (present_result) {
+     case VK_SUCCESS:
+       return PaintResult::kPresented;

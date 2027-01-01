@@ -16,6 +16,7 @@ struct PadSample {
   uint16_t buttons = 0;
   float lx = 0;
   float ly = 0;
+  float ry = 0;
 };
 
 bool ComboJustPressed(uint16_t previous_buttons, uint16_t current_buttons,
@@ -47,7 +48,10 @@ class ChordGate {
 class PadReader {
  public:
   std::vector<Command> Update(const PadSample& pad, int64_t now_ms);
-  bool ToggleChord(const PadSample& pad, int64_t now_ms);
+  // `buttons`: Back + Start counts, `sticks`: L3 + R3 counts.
+  bool ToggleChord(const PadSample& pad, int64_t now_ms, bool buttons = true, bool sticks = true);
+  // True once when Back alone has been held for a second. Back held while `allowed` is false has to be let go first.
+  bool OpenHold(const PadSample& pad, int64_t now_ms, bool allowed);
   void Reset(const PadSample& pad);
   float QuitHoldProgress(int64_t now_ms) const;
 
@@ -61,6 +65,7 @@ class PadReader {
   int64_t quit_started_ms_ = 0;
   ChordGate chord_;        // Back + Start
   ChordGate stick_chord_;  // L3 + R3
+  ChordGate open_hold_;    // Back alone
 };
 
 }  // namespace rex::glue::options

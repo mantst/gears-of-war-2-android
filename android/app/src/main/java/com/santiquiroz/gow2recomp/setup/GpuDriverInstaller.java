@@ -25,6 +25,8 @@ public final class GpuDriverInstaller {
     private static final String META = "meta.json";
     private static final int MAX_ENTRIES = 64;
     private static final long MAX_BYTES = 256L * 1024 * 1024;
+    private static final long MAX_META_BYTES = 64L * 1024;
+    private static final int MAX_LABEL_CHARS = 80;
     private static final int BUFFER_SIZE = 64 * 1024;
 
     /** An installed driver: its folder, the library to load from it and a name to show. */
@@ -44,6 +46,7 @@ public final class GpuDriverInstaller {
     }
 
     public static Driver installed(File filesDir) {
+        GameInstaller.recoverPrevious(new File(filesDir, DRIVER_FOLDER));
         try {
             return read(new File(filesDir, DRIVER_FOLDER));
         } catch (IOException | GameSetupException e) {
@@ -81,17 +84,20 @@ public final class GpuDriverInstaller {
                 if (++entries > MAX_ENTRIES || !SafeName.isSafe(entry.getName())) {
                     throw notADriver();
                 }
-                total = copyEntry(in, new File(target, entry.getName()), total, buffer);
+                long entryLimit = META.equals(entry.getName()) ? MAX_META_BYTES : MAX_BYTES;
+                total = copyEntry(in, new File(target, entry.getName()), total, entryLimit, buffer);
             }
         }
     }
 
-    private static long copyEntry(InputStream in, File file, long total, byte[] buffer)
+    private static long copyEntry(InputStream in, File file, long total, long entryLimit, byte[] buffer)
             throws IOException, GameSetupException {
+        long entryBytes = 0L;
         try (FileOutputStream out = new FileOutputStream(file)) {
             for (int read = in.read(buffer); read > 0; read = in.read(buffer)) {
+                entryBytes += read;
                 total += read;
-                if (total > MAX_BYTES) {
+                if (entryBytes > entryLimit || total > MAX_BYTES) {
                     throw notADriver();
                 }
                 out.write(buffer, 0, read);
@@ -102,7 +108,7 @@ public final class GpuDriverInstaller {
 
     private static Driver read(File dir) throws IOException, GameSetupException {
         File meta = new File(dir, META);
-        if (!meta.isFile()) {
+        if (!meta.isFile() || meta.length() > MAX_META_BYTES) {
             throw notADriver();
         }
         try {
@@ -111,11 +117,21 @@ public final class GpuDriverInstaller {
             if (!SafeName.isSafe(library) || !library.endsWith(".so") || !new File(dir, library).isFile()) {
                 throw notADriver();
             }
-            String label = (json.optString("name", library) + " " + json.optString("driverVersion", "")).trim();
+            String label = cleanLabel(json.optString("name", library) + " " + json.optString("driverVersion", ""));
             return new Driver(dir, library, label);
         } catch (JSONException e) {
             throw notADriver();
         }
+    }
+
+    private static String cleanLabel(String raw) {
+        StringBuilder clean = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            clean.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        String result = clean.toString().trim();
+        return result.length() > MAX_LABEL_CHARS ? result.substring(0, MAX_LABEL_CHARS) : result;
     }
 
     private static GameSetupException notADriver() {

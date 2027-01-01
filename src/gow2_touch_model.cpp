@@ -13,9 +13,6 @@ namespace {
 
 constexpr float kStickZoneMaxX = 0.40f;
 constexpr float kStickZoneMinY = 0.15f;
-constexpr float kStickRadius = 0.10f;
-constexpr float kStickIdleX = 0.17f;
-constexpr float kStickIdleY = 0.72f;
 constexpr float kHitSlop = 1.2f;
 // A tap stays pressed until the game has read it, and at least this long.
 constexpr int64_t kMinPressMs = 100;
@@ -105,7 +102,7 @@ bool DragsTheCamera(ControlId id) {
 constexpr std::array<std::string_view, kControlCount> kControlNames = {
     "rt",      "lt",        "a",         "b",          "x",     "y",    "rb", "lb",
     "dpad_up", "dpad_down", "dpad_left", "dpad_right", "start", "back", "r3", "gear",
-    "aim_fire"};
+    "aim_fire", "move"};
 
 constexpr float kPositionUnits = 10000.0f;
 constexpr float kPercent = 100.0f;
@@ -155,11 +152,12 @@ bool IsDpad(ControlId id) {
 }
 
 int FindNearestButton(const Layout& layout, float x, float y, float width, float height, float scale,
-                      bool hidden_too) {
+                      bool editing) {
   int best_index = -1;
   float best_dist_sq = 0.0f;
   for (size_t i = 0; i < kControlCount; ++i) {
-    if (!layout[i].visible && !hidden_too) continue;
+    if (!layout[i].visible && !editing) continue;
+    if (ControlAt(i) == ControlId::kMove && !editing) continue;  // not a button, see ClaimStickOrLook
     const float max_dist = DefaultLayout()[i].radius * height * scale * layout[i].scale * kHitSlop;
     const float dx = x - layout[i].x * width;
     const float dy = y - layout[i].y * height;
@@ -202,24 +200,44 @@ int16_t QuantizeAxis(float normalized) {
 const std::array<ControlSpec, kControlCount>& DefaultLayout() {
   static constexpr std::array<ControlSpec, kControlCount> kLayout = {{
       {ControlId::kFire, 0.7508f, 0.8749f, 0.085f, "RT", 0.8f},
-      {ControlId::kAim, 0.0518f, 0.6200f, 0.065f, "LT"},
+      {ControlId::kAim, 0.0518f, 0.6200f, 0.068f, "LT"},
       {ControlId::kA, 0.8405f, 0.8762f, 0.060f, "A"},
-      {ControlId::kB, 0.9333f, 0.7911f, 0.055f, "B"},
-      {ControlId::kX, 0.8281f, 0.4717f, 0.055f, "X"},
-      {ControlId::kY, 0.9462f, 0.4284f, 0.055f, "Y"},
+      {ControlId::kB, 0.9333f, 0.7911f, 0.060f, "B"},
+      {ControlId::kX, 0.8281f, 0.4717f, 0.060f, "X"},
+      {ControlId::kY, 0.9462f, 0.4284f, 0.060f, "Y"},
       {ControlId::kRightShoulder, 0.8660f, 0.3294f, 0.055f, "RB"},
       {ControlId::kLeftShoulder, 0.0513f, 0.3144f, 0.055f, "LB"},
       {ControlId::kDpadUp, 0.1537f, 0.3550f, 0.045f, "^"},
       {ControlId::kDpadDown, 0.1537f, 0.5550f, 0.045f, "v"},
       {ControlId::kDpadLeft, 0.1037f, 0.4550f, 0.045f, "<"},
       {ControlId::kDpadRight, 0.2037f, 0.4550f, 0.045f, ">"},
-      {ControlId::kStart, 0.8621f, 0.0656f, 0.040f, "Start"},
-      {ControlId::kBack, 0.7821f, 0.0656f, 0.040f, "Back"},
+      {ControlId::kStart, 0.8621f, 0.0656f, 0.040f, "START"},
+      {ControlId::kBack, 0.7821f, 0.0656f, 0.040f, "BACK"},
       {ControlId::kRightThumb, 0.9277f, 0.2333f, 0.040f, "R3"},
       {ControlId::kSettings, 0.965f, 0.07f, 0.035f, "Settings"},
-      {ControlId::kAimFire, 0.9031f, 0.6011f, 0.065f, "LT+RT"},
+      {ControlId::kAimFire, 0.9031f, 0.6011f, 0.068f, "LT+RT"},
+      // As far from the bottom of the screen as from the D-pad above it.
+      {ControlId::kMove, 0.17f, 0.7996f, 0.10f, ""},
   }};
   return kLayout;
+}
+
+ControlShape ShapeOf(ControlId id) {
+  switch (id) {
+    case ControlId::kStart:
+    case ControlId::kBack:
+      return {1.2f, 0.65f, 0.3f};
+    case ControlId::kLeftShoulder:
+    case ControlId::kRightShoulder:
+      return {1.2f, 0.72f, 0.4f};
+    case ControlId::kDpadUp:
+    case ControlId::kDpadDown:
+    case ControlId::kDpadLeft:
+    case ControlId::kDpadRight:
+      return {0.98f, 0.98f, 0.25f};
+    default:
+      return {};
+  }
 }
 
 Layout DefaultPlacements() {
@@ -305,8 +323,9 @@ void LayoutEditor::KeepInside() {
   for (size_t i = 0; i < kControlCount; ++i) {
     if (!InGroup(i)) continue;
     const float r = Radius(i);
-    left = std::max(left, r - layout_[i].x * width_);
-    right = std::max(right, layout_[i].x * width_ + r - width_);
+    const float half = r * std::max(1.0f, ShapeOf(ControlAt(i)).half_width);
+    left = std::max(left, half - layout_[i].x * width_);
+    right = std::max(right, layout_[i].x * width_ + half - width_);
     up = std::max(up, r - layout_[i].y * height_);
     down = std::max(down, layout_[i].y * height_ + r - height_);
   }
@@ -450,9 +469,24 @@ void TouchModel::RegisterPress(ControlId id, int64_t now_ms) {
   }
 }
 
+float TouchModel::StickRadius() const {
+  const size_t index = static_cast<size_t>(ControlId::kMove);
+  return DefaultLayout()[index].radius * height_ * settings_.scale * layout_[index].scale;
+}
+
+// The side of the screen the stick rests on, and the stick itself wherever it is.
+bool TouchModel::InStickZone(float x, float y) const {
+  const Placement& rest = layout_[static_cast<size_t>(ControlId::kMove)];
+  if (std::hypot(x - rest.x * width_, y - rest.y * height_) <= StickRadius()) return true;
+  const float from_edge = rest.x > 0.5f ? width_ - x : x;
+  return from_edge < kStickZoneMaxX * width_ && y > kStickZoneMinY * height_;
+}
+
 TouchModel::PointerTarget TouchModel::ClaimStickOrLook(float x, float y) {
-  if (x < kStickZoneMaxX * width_) {
-    if (y <= kStickZoneMinY * height_ || stick_active_) return PointerTarget::kNone;
+  const bool stick_side = (layout_[static_cast<size_t>(ControlId::kMove)].x > 0.5f ? width_ - x : x) <
+                          kStickZoneMaxX * width_;
+  if (stick_side || InStickZone(x, y)) {
+    if (!InStickZone(x, y) || stick_active_) return PointerTarget::kNone;
     stick_active_ = true;
     stick_base_x_ = x;
     stick_base_y_ = y;
@@ -629,7 +663,7 @@ void TouchModel::AddControl(PadState& state, ControlId id, bool pressed) const {
 }
 
 void TouchModel::LeftStick(PadState& state) const {
-  const float r = kStickRadius * height_ * settings_.scale;
+  const float r = StickRadius();
   if (!stick_active_ || r <= 0.0f) {
     return;
   }
@@ -754,7 +788,7 @@ std::vector<ControlView> TouchModel::Controls(int64_t now_ms) const {
   views.reserve(kControlCount);
   for (const ControlSpec& spec : layout) {
     const Placement& placement = layout_[static_cast<size_t>(spec.id)];
-    if (!placement.visible) continue;
+    if (!placement.visible || spec.id == ControlId::kMove) continue;  // the stick is Stick()
     const bool toggled_aim = spec.id == ControlId::kAim && settings_.aim_toggle;
     const bool pressed = toggled_aim ? aim_toggle_flag_
                                      : IsHeld(spec.id) || IsPendingForAnyone(spec.id, now_ms);
@@ -771,12 +805,14 @@ std::vector<ControlView> TouchModel::Controls(int64_t now_ms) const {
 }
 
 StickView TouchModel::Stick() const {
-  const float r = kStickRadius * height_ * settings_.scale;
+  const float r = StickRadius();
   if (!stick_active_) {
-    const float idle_x = kStickIdleX * width_;
-    const float idle_y = kStickIdleY * height_;
+    const Placement& rest = layout_[static_cast<size_t>(ControlId::kMove)];
+    const float idle_x = rest.x * width_;
+    const float idle_y = rest.y * height_;
     return StickView{
         .active = false,
+        .visible = rest.visible,
         .base_x = idle_x,
         .base_y = idle_y,
         .knob_x = idle_x,

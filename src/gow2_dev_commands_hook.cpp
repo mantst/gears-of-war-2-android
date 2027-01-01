@@ -3,6 +3,7 @@
 // Polls gow2_dev_command_file for console commands and writes per-line results to <file>.ack.
 
 #include "gow2_dev_commands.h"
+#include "gow2_test_switches.h"
 #include "gow2_dev_guest_calls.h"
 #include "gow2_dev_host_verbs.h"
 #include "gow2_engine_tick.h"
@@ -77,7 +78,7 @@ std::string EngineClassName(const uint8_t* base, uint32_t engine) {
 
 void InitializePump(const PPCContext& ctx, uint8_t* base, Pump* pump) {
   pump->initialized = true;
-  pump->path = REXCVAR_GET(gow2_dev_command_file);
+  if (kTestSwitches) pump->path = REXCVAR_GET(gow2_dev_command_file);
   if (pump->path.empty()) return;
   if (!IsGameEngine(base, ctx.r3.u32)) {
     REXLOG_WARN("DEVCMD off: the engine object is a {}, not a GameEngine",

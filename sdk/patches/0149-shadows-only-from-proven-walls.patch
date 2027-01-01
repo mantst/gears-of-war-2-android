@@ -1,0 +1,140 @@
+diff --git a/src/graphics/vulkan/host_ao_shaders.h b/src/graphics/vulkan/host_ao_shaders.h
+index bdbddfe..1e4015e 100644
+--- a/src/graphics/vulkan/host_ao_shaders.h
++++ b/src/graphics/vulkan/host_ao_shaders.h
+@@ -395,23 +395,42 @@ void main() {
+             float t = mix(7.0, 175.0, a) * pc.filtering.w;
+             vec3 at = start + pc.light.xyz * t + side * (fract(shift * 7.0 + float(j) * 0.618034) - 0.5) * (5.0 + 0.13 * t);
+             if (at.z < 1.0) break;
+-            ivec2 pos = ivec2(at.xy / (at.z * invFocal) + 0.5 * vec2(pc.image.xy));
++            ivec2 pos = ivec2(floor(at.xy / (at.z * invFocal) + 0.5 * vec2(pc.image.xy)));
+             // Past the edge of the picture: what stands at the edge goes on in the same plane (reciprocal depth is
+             // linear on a plane).
+             ivec2 inside = clamp(pos, ivec2(0), ivec2(pc.image.xy) - 1);
+-            float past = length(vec2(pos - inside)) / float(pc.image.y);
++            ivec2 out_ = pos - inside;
++            float past = length(vec2(out_)) / float(pc.image.y);
+             if (past > 1.0) break;
+             float oq = texelFetch(halfDepth, inside / 2, 0).r, edge = oq;
++            if (oq <= 0.0) continue;
++            vec2 grad = vec2(0.0);
++            float planeConf = 1.0;
++            float extrapFade = 1.0;
+             if (past > 0.0) {
+-                ivec2 out_ = pos - inside, back = ivec2(sign(vec2(out_))) * 12;
+-                float qx = texelFetch(halfDepth, (inside - ivec2(back.x, 0)) / 2, 0).r;
+-                float qy = texelFetch(halfDepth, (inside - ivec2(0, back.y)) / 2, 0).r;
+-                vec2 grow = vec2(oq - qx, oq - qy);
+-                // A jump in depth beside the edge is no plane: go on level then.
+-                grow *= vec2(lessThan(abs(grow), vec2(0.06 * oq)));
+-                oq = clamp(oq + dot(grow, vec2(abs(out_)) / 12.0), 0.35 * oq, 3.0 * oq);
++                vec2 limLo = 14.0 * edge * invFocal;
++                vec2 limHi = 32.0 * edge * invFocal;
++                if (out_.x != 0) {
++                    int sx = out_.x > 0 ? -4 : 4;
++                    float qx = texelFetch(halfDepth, (inside + ivec2(sx, 0)) / 2, 0).r;
++                    float dx = qx - edge;
++                    float wx = qx > 0.0 ? 1.0 - smoothstep(limLo.x, limHi.x, abs(dx)) : 0.0;
++                    grad.x = (dx / float(sx)) * wx;
++                    planeConf *= wx;
++                }
++                if (out_.y != 0) {
++                    int sy = out_.y > 0 ? -4 : 4;
++                    float qy = texelFetch(halfDepth, (inside + ivec2(0, sy)) / 2, 0).r;
++                    float dy = qy - edge;
++                    float wy = qy > 0.0 ? 1.0 - smoothstep(limLo.y, limHi.y, abs(dy)) : 0.0;
++                    grad.y = (dy / float(sy)) * wy;
++                    planeConf *= wy;
++                }
++                oq = edge + dot(grad, vec2(out_));
++                if (oq <= 0.25 * edge) continue;
++                extrapFade = smoothstep(0.25 * edge, 0.45 * edge, oq) * (1.0 - smoothstep(2.2 * edge, 3.0 * edge, oq));
++                if (extrapFade <= 0.0) continue;
+             }
+-            if (oq <= 0.0) continue;
+             float front = at.z - 1.0 / oq;
+             if (front < 1.0 || front > thick) continue;
+             // Nothing small on the ground throws a shadow (papers, wires, rubble): what is hit has to reach knee height,
+@@ -421,10 +440,80 @@ void main() {
+             // Outside of the picture only what is seen to be tall at its edge counts.
+             if (past > 0.0) height = min(height, dot(vec3((vec2(inside) + 0.5 - 0.5 * vec2(pc.image.xy)) * invFocal, 1.0) / edge - start, pc.up.xyz));
+             float tall = smoothstep(20.0, 26.0, height);
+-            if (tall < 1.0) {
++            if (past > 0.0) {
++                tall *= planeConf * extrapFade;
++                if (tall <= 0.0) continue;
++                // How tall the thing is out there can be seen where it is still in the picture: follow it level, at the
++                // height of the hit, back over the edge. Air there means that it ends lower.
++                vec2 limLo = 14.0 * edge * invFocal;
++                vec2 limHi = 32.0 * edge * invFocal;
++                if (out_.x == 0) {
++                    float qm = inside.x >= 4 ? texelFetch(halfDepth, (inside - ivec2(4, 0)) / 2, 0).r : 0.0;
++                    float qp = inside.x + 4 < int(pc.image.x) ? texelFetch(halfDepth, (inside + ivec2(4, 0)) / 2, 0).r : 0.0;
++                    float dm = edge - qm, dp = qp - edge;
++                    float wm = qm > 0.0 ? 1.0 - smoothstep(limLo.x, limHi.x, abs(dm)) : 0.0;
++                    float wp = qp > 0.0 ? 1.0 - smoothstep(limLo.x, limHi.x, abs(dp)) : 0.0;
++                    float am = abs(dm) / edge + 0.002, ap = abs(dp) / edge + 0.002;
++                    float km = wm / (am * am), kp = wp / (ap * ap);
++                    float ksum = km + kp;
++                    grad.x = ksum > 0.0 ? ((km * dm + kp * dp) / ksum) * 0.25 : 0.0;
++                    tall *= max(wm, wp);
++                } else if (out_.y == 0) {
++                    float qm = inside.y >= 4 ? texelFetch(halfDepth, (inside - ivec2(0, 4)) / 2, 0).r : 0.0;
++                    float qp = inside.y + 4 < int(pc.image.y) ? texelFetch(halfDepth, (inside + ivec2(0, 4)) / 2, 0).r : 0.0;
++                    float dm = edge - qm, dp = qp - edge;
++                    float wm = qm > 0.0 ? 1.0 - smoothstep(limLo.y, limHi.y, abs(dm)) : 0.0;
++                    float wp = qp > 0.0 ? 1.0 - smoothstep(limLo.y, limHi.y, abs(dp)) : 0.0;
++                    float am = abs(dm) / edge + 0.002, ap = abs(dp) / edge + 0.002;
++                    float km = wm / (am * am), kp = wp / (ap * ap);
++                    float ksum = km + kp;
++                    grad.y = ksum > 0.0 ? ((km * dm + kp * dp) / ksum) * 0.25 : 0.0;
++                    tall *= max(wm, wp);
++                }
++                if (tall <= 0.0) continue;
++                vec2 mid = vec2(inside) + 0.5 - 0.5 * vec2(pc.image.xy);
++                vec3 plane = vec3(grad / invFocal, edge - dot(grad, mid));
++                vec3 along = cross(plane, pc.up.xyz);
++                float wallness = dot(along, along) / max(dot(plane, plane), 1e-20);
++                tall *= smoothstep(0.10, 0.35, wallness);
++                if (tall <= 0.0) continue;
++                along = normalize(along);
++                // Intersect the level line along the wall with the inset picture frustum.
++                vec2 r = (0.5 * vec2(pc.image.xy) - 4.0) * invFocal;
++                vec4 fa = vec4(hit.x + r.x * hit.z, r.x * hit.z - hit.x,
++                               hit.y + r.y * hit.z, r.y * hit.z - hit.y);
++                vec4 fb = vec4(along.x + r.x * along.z, r.x * along.z - along.x,
++                               along.y + r.y * along.z, r.y * along.z - along.y);
++                bvec4 smallB = lessThan(abs(fb), vec4(1e-6));
++                vec4 ft = -fa / mix(fb, vec4(1.0), smallB);
++                vec4 lo = mix(vec4(-1e9), ft, greaterThan(fb, vec4(1e-6)));
++                lo = mix(lo, mix(vec4(-1e9), vec4(2e9), lessThan(fa, vec4(0.0))), smallB);
++                vec4 hi = mix(vec4(1e9), ft, lessThan(fb, vec4(-1e-6)));
++                float sMin = max(max(lo.x, lo.y), max(lo.z, lo.w));
++                float sMax = min(min(hi.x, hi.y), min(hi.z, hi.w));
++                if (along.z > 1e-6)       sMin = max(sMin, (1.0 - hit.z) / along.z);
++                else if (along.z < -1e-6) sMax = min(sMax, (1.0 - hit.z) / along.z);
++                else if (hit.z < 1.0)     sMin = 2e9;
++                if (sMin < sMax) {
++                    float s = clamp(0.0, sMin, sMax);
++                    vec3 seen = hit + along * s;
++                    float chordFade = smoothstep(0.0, 0.04, (sMax - sMin) / max(seen.z, 1.0));
++                    float walkFade = 1.0 - smoothstep(1.8, 3.2, abs(s) / max(hit.z, 1.0));
++                    float nearFade = smoothstep(1.0, 20.0, seen.z);
++                    tall *= chordFade * walkFade * nearFade;
++                    if (tall <= 0.0) continue;
++                    ivec2 spot = clamp(ivec2(floor(seen.xy / (seen.z * invFocal) + 0.5 * vec2(pc.image.xy))), ivec2(0), ivec2(pc.image.xy) - 1);
++                    float sq = texelFetch(halfDepth, spot / 2, 0).r;
++                    float tol = clamp(4.0 + 0.008 * seen.z, 4.0, 14.0);
++                    tall *= sq > 0.0 ? smoothstep(-2.2 * tol, -tol, seen.z - 1.0 / sq) : 0.0;
++                } else {
++                    tall = 0.0;
++                }
++            }
++            if (past == 0.0 && tall < 1.0) {
+                 vec3 over = hit + pc.up.xyz * (26.0 - height);
+                 ivec2 above = ivec2(over.xy / (over.z * invFocal) + 0.5 * vec2(pc.image.xy));
+-                if (past > 0.0 || over.z < 1.0 || any(lessThan(above, ivec2(0))) || any(greaterThanEqual(above, ivec2(pc.image.xy)))) continue;
++                if (over.z < 1.0 || any(lessThan(above, ivec2(0))) || any(greaterThanEqual(above, ivec2(pc.image.xy)))) continue;
+                 float aq = texelFetch(halfDepth, above / 2, 0).r;
+                 float gap = aq > 0.0 ? over.z - 1.0 / aq : -1e6;
+                 tall = max(tall, smoothstep(-14.0, -8.0, gap) * (1.0 - smoothstep(0.8 * thick, thick, gap)));

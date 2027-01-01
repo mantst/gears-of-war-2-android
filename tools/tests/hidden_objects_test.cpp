@@ -54,6 +54,7 @@ static void Draw(const Matrix& m, const float o[3], const std::vector<Box>& boxe
 
 int main(int argc, char** argv) {
   const int scenes = argc > 1 ? std::atoi(argv[1]) : 60;
+  const int part = argc > 2 ? std::atoi(argv[2]) : 0;  // 1 or 2 runs one half, so that both can run at once
   int checks = 0, failures = 0;
   auto expect = [&](bool ok, const char* what) { ++checks; if (!ok && ++failures < 20) std::printf("FAIL: %s\n", what); };
   std::mt19937 rng(7);
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
   long moving_hidden[kSteps] = {}, late[kSteps] = {}, late_pixels[kSteps] = {}, old_hidden[kSteps] = {}, old_late[kSteps] = {}, no_pixel[kSteps] = {};
   Shifter shifter;
   long hidden_total = 0, truly_hidden = 0, objects = 0;
-  for (int scene = 0; scene < scenes; ++scene) {
+  for (int scene = 0; scene < (part == 2 ? 0 : scenes); ++scene) {
     const float o[3] = {rnd(-9000, 9000), rnd(-9000, 9000), rnd(200, 900)};
     const float yaw = rnd(0, 6.28f), pitch = rnd(-0.4f, 0.4f);
     const bool reversed = scene & 1;
@@ -133,16 +134,116 @@ int main(int argc, char** argv) {
     }
   }
   Motion motion;
-  float p[3] = {0, 0, 0};
-  expect(motion.Allowance(0x1000, p, 1, 5) < 0, "a new object is in sight");
-  expect(motion.Allowance(0x1000, p, 2, 5) == 0, "one that stands still needs no room");
+  float p[6] = {0, 0, 0, 10, 10, 10};
+  auto follow = [&](uint32_t view) { return motion.Follow(0x1000, 7, false, p, view, 5, nullptr); };
+  expect(follow(1) < 0, "a new object is in sight");
+  expect(follow(2) == 0, "one that stands still needs no room");
   p[0] = 10;
-  expect(std::fabs(motion.Allowance(0x1000, p, 3, 5) - 50) < 0.01f, "one that moves gets room for five views");
-  expect(motion.Allowance(0x1000, p, 4, 5) > 30, "and keeps some when it stops");
-  for (uint32_t v = 5; v < 40; ++v) motion.Allowance(0x1000, p, v, 5);
-  expect(motion.Allowance(0x1000, p, 40, 5) == 0, "but not for ever");
-  expect(motion.Allowance(0x1000, p, 60, 5) < 0, "after a pause it is new again");
-  expect(hidden_total > 3 * scenes, "finds hidden objects at all");
+  expect(std::fabs(follow(3) - 50) < 0.01f, "one that moves gets room for five views");
+  expect(follow(4) > 30, "and keeps some when it stops");
+  for (uint32_t v = 5; v < 40; ++v) follow(v);
+  expect(follow(40) == 0, "but not for ever");
+  expect(motion.Follow(0x1000, 8, false, p, 41, 5, nullptr) < 0, "another kind at the same address is new");
+  expect(follow(60) < 0, "after a pause it is new again");
+  {
+    Motion many;
+    int known = 0;
+    for (uint32_t view = 1; view <= 2; ++view)
+      for (uint32_t i = 0; i < 4000; ++i) known += many.Follow(0x42000000 + i * 0x180, 7, false, p, view, 5, nullptr) == 0;
+    expect(known > 3990, "four thousand objects do not push each other out");
+    Movers full;
+    for (int i = 0; i < 3000; ++i) full.Add(5, p, p + 3, 1);
+    expect(full.Full(5) && !full.Full(4), "a list that is too long is noticed");
+  }
+  // Somebody walks, stands and starts again in front of a building, and a cart starts and stops; in the order of the real
+  // game: the picture is three views old and is prepared before the objects of the new view are looked at.
+  struct Tally { long missing = 0, pixels = 0, left_out = 0, reported = 0, maybe = 0; } plain, now;
+  long out_of_sight = 0;
+  const int walks = part == 1 ? 0 : std::max(scenes / 8, 12);
+  for (int scene = 0; scene < walks; ++scene) {
+    const float o[3] = {rnd(-9000, 9000), rnd(-9000, 9000), 300};
+    const bool reversed = scene & 1;
+    const Matrix m = Camera(o, 0, 0, reversed);
+    const DepthLine line = MakeDepthLine(m, o);
+    const int tx = W / 8, ty = H / 8;
+    std::vector<Box> boxes;
+    boxes.push_back({{o[0] + rnd(120, 600), o[1] + rnd(-150, 150), o[2] - 20}, {25, 30, 90}});   // the person
+    boxes.push_back({{o[0] + rnd(300, 650), o[1] + rnd(-250, 250), o[2] - 60}, {60, 40, 50}});   // the cart
+    boxes.push_back({{o[0] + 700, o[1] + 350, o[2]}, {20, 250, 300}});                           // a wall that stays
+    for (int i = 0; i < 60; ++i) boxes.push_back({{o[0] + rnd(800, 4000), o[1] + rnd(-900, 900), o[2] + rnd(-300, 300)}, {rnd(5, 60), rnd(5, 60), rnd(5, 60)}});
+    const float speed = rnd(2, 12) * (scene & 2 ? 1 : -1), cart = rnd(2, 10) * (scene & 4 ? 1 : -1);
+    constexpr uint32_t kFigure = 1, kThing = 2, kSky = 3;
+    Motion walk;
+    Movers movers;
+    Loosener loosener;
+    Truth truth_plain, truth_now;
+    std::vector<std::vector<float>> pictures(16);
+    std::vector<float> depth;
+    std::vector<int> owner;
+    float sky[6] = {o[0], o[1], o[2], 150000, 150000, 150000};
+    for (uint32_t view = 1; view <= 14; ++view) {
+      if (view % 7 > 2) boxes[0].c[1] += speed;
+      if (view % 9 > 4) boxes[1].c[1] += cart;
+      sky[0] += 3;
+      Draw(m, o, boxes, depth, owner);
+      std::vector<int> pixels(boxes.size());
+      for (int i : owner) if (i >= 0) ++pixels[i];
+      std::vector<float>& tiles = pictures[view];
+      tiles.assign(tx * ty, 9.0f);
+      for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) tiles[y / 8 * tx + x / 8] = std::min(tiles[y / 8 * tx + x / 8], depth[y * W + x]);
+      const bool usable = view > 3;
+      const uint32_t then = view - 3;
+      if (usable) {
+        loosener.Start(pictures[then].data(), tx, ty);
+        for (const Movers::Box& box : movers.At(then)) loosener.Loosen(m, line, W, H, box.centre, box.extent, box.Moved(4));
+      }
+      std::vector<Box> drawn_plain, drawn_now;
+      walk.Follow(0x90000, kSky, false, sky, view, 5, &movers);
+      for (uint32_t i = 0; i < boxes.size(); ++i) {
+        float box[6];
+        for (int k = 0; k < 3; ++k) box[k] = boxes[i].c[k], box[k + 3] = boxes[i].e[k];
+        const float room = walk.Follow(0x1000 + i * 0x100, i ? kThing : kFigure, i == 0, box, view, 5, &movers);
+        if (!usable || room < 0) continue;
+        out_of_sight += pixels[i] == 0;
+        const auto count = [&](const float* picture, Tally& tally, Truth& truth, std::vector<Box>& drawn) {
+          if (!Hidden(m, line, DepthTiles{picture, tx, ty, float(W), float(H)}, box, box + 3, room)) {
+            drawn.push_back(boxes[i]);
+            return;
+          }
+          ++tally.left_out;
+          tally.missing += pixels[i] != 0;
+          tally.pixels += pixels[i];
+          truth.LeftOut(view, 0x1000 + i * 0x100, kThing, box);
+        };
+        count(pictures[then].data(), plain, truth_plain, drawn_plain);
+        count(loosener.Result(), now, truth_now, drawn_now);
+      }
+      if (!usable) continue;
+      // The game's own picture of this view has only what was drawn.
+      const auto check = [&](const std::vector<Box>& drawn, Truth& truth) {
+        std::vector<float> left(tx * ty, 9.0f);
+        Draw(m, o, drawn, depth, owner);
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) left[y / 8 * tx + x / 8] = std::min(left[y / 8 * tx + x / 8], depth[y * W + x]);
+        truth.Check(view, m, line, DepthTiles{left.data(), tx, ty, float(W), float(H)}, true);
+      };
+      check(drawn_plain, truth_plain);
+      check(drawn_now, truth_now);
+    }
+    expect(movers.At(12).size() <= 2, "only the person and the cart move");
+    plain.reported += truth_plain.counts.likely, plain.maybe += truth_plain.counts.maybe;
+    now.reported += truth_now.counts.likely, now.maybe += truth_now.counts.maybe;
+  }
+  if (part != 1) {
+  expect(plain.missing > 0 && plain.reported > 0, "without the rule there is a trail, and the counter reports it");
+  expect(now.missing * 50 <= plain.missing, "nearly nothing is missing behind moving things");
+  expect(now.left_out * 10 > plain.left_out * 5, "most of what is hidden is still left out");
+  const char* rule[2] = {"old rule", "new rule"};
+  const Tally* tallies[2] = {&plain, &now};
+  for (int i = 0; i < 2; ++i)
+    std::printf("moving things, %d scenes of 11 views, %s: left out %ld of %ld out of sight, wrongly %ld (%ld pixels), counter says %ld likely, %ld maybe\n", walks, rule[i],
+                tallies[i]->left_out, out_of_sight, tallies[i]->missing, tallies[i]->pixels, tallies[i]->reported, tallies[i]->maybe);
+  }
+  if (part != 2) expect(hidden_total > 3 * scenes, "finds hidden objects at all");
   std::printf("%d checks, %d failed; %ld objects, %ld without a pixel, %ld called hidden\n", checks, failures, objects, truly_hidden, hidden_total);
   const char* names[kSteps] = {"still", "swaying", "walking", "turning by a door", "spinning by a door", "running fast"};
   for (int i = 0; i < kSteps; ++i)

@@ -3600,7 +3600,7 @@ index 7622f078..1a48af0c 100644
 +                    "*.signs.vk.xpso file")
 +    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 +
-+REXCVAR_DEFINE_INT32(vulkan_fast_shader_math, REX_PHONE_DEFAULT(7, 0), "GPU/Vulkan",
++REXCVAR_DEFINE_INT32(vulkan_fast_shader_math, REX_PHONE_DEFAULT(3, 0), "GPU/Vulkan",
 +                     "Cheaper shader arithmetic, sum of: 1 - pixel shaders multiply without the "
 +                     "0 * infinity rule, 2 - pixel shaders may fuse multiply and add, 4 and 8 - "
 +                     "the same for vertex shaders")

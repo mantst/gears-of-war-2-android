@@ -1,0 +1,325 @@
+diff --git a/include/rex/graphics/vulkan/pipeline_cache.h b/include/rex/graphics/vulkan/pipeline_cache.h
+index b8bd37c..43b62b8 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache.h
++++ b/include/rex/graphics/vulkan/pipeline_cache.h
+@@ -436,6 +436,7 @@ class VulkanPipelineCache {
+   string::StringBuffer ucode_disasm_buffer_;
+   // Reusable shader translator on the command processor thread.
+   std::unique_ptr<SpirvShaderTranslator> shader_translator_;
++  std::unique_ptr<SpirvShaderTranslator> CreateShaderTranslator() const;
+ 
+   struct LayoutUID {
+     size_t uid;
+diff --git a/include/rex/graphics/vulkan/pipeline_cache_file.h b/include/rex/graphics/vulkan/pipeline_cache_file.h
+index 62ed0fa..9451b85 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache_file.h
++++ b/include/rex/graphics/vulkan/pipeline_cache_file.h
+@@ -27,6 +27,8 @@ struct DeviceIdentity {
+   uint32_t device_id = 0;
+   uint32_t driver_version = 0;
+   uint8_t pipeline_cache_uuid[16] = {};
++  // Of the shader translator. Data built from other shaders would only make the file grow. 0 in older files.
++  uint32_t shader_version = 0;
+ };
+ 
+ inline constexpr uint32_t kMagic = 0x43505647;  // "GVPC"
+@@ -42,6 +44,7 @@ enum class LoadStatus {
+   kBadMagic,
+   kBadVersion,
+   kOtherDevice,
++  kOtherShaders,
+   kBadSize,
+   kBadHash,
+   kBadVulkanHeader,
+@@ -67,6 +70,8 @@ inline const char* LoadStatusName(LoadStatus status) {
+       return "bad version";
+     case LoadStatus::kOtherDevice:
+       return "other device or driver";
++    case LoadStatus::kOtherShaders:
++      return "other shader version";
+     case LoadStatus::kBadSize:
+       return "bad size";
+     case LoadStatus::kBadHash:
+@@ -106,7 +111,7 @@ inline std::vector<uint8_t> Wrap(const DeviceIdentity& device, const uint8_t* da
+   WriteLittleEndian(file.data() + 8, device.vendor_id);
+   WriteLittleEndian(file.data() + 12, device.device_id);
+   WriteLittleEndian(file.data() + 16, device.driver_version);
+-  WriteLittleEndian(file.data() + 20, uint32_t(0));
++  WriteLittleEndian(file.data() + 20, device.shader_version);
+   std::memcpy(file.data() + 24, device.pipeline_cache_uuid, 16);
+   WriteLittleEndian(file.data() + 40, uint64_t(size));
+   WriteLittleEndian(file.data() + 48, HashData(data, size));
+@@ -152,6 +157,9 @@ inline Unwrapped Unwrap(const uint8_t* file, size_t file_size, const DeviceIdent
+   if (!MatchesDevice(file, device)) {
+     return {LoadStatus::kOtherDevice};
+   }
++  if (ReadLittleEndian<uint32_t>(file + 20) != device.shader_version) {
++    return {LoadStatus::kOtherShaders};
++  }
+   const size_t size = file_size - kHeaderSize;
+   if (ReadLittleEndian<uint64_t>(file + 40) != size) {
+     return {LoadStatus::kBadSize};
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index ece03d0..9d164b9 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -25,6 +25,7 @@
+ #include <set>
+ #include <string>
+ #include <string_view>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -174,6 +175,28 @@ namespace rex::graphics::vulkan {
+ 
+ namespace {
+ 
++// Threads for what the storage holds. At the start nothing else runs, so a phone gives all its cores.
++uint32_t GetStorageThreadCount(bool blocking) {
++  uint32_t processor_count = rex::thread::logical_processor_count();
++  if (!processor_count) {
++    // Pick some reasonable amount if couldn't determine the number of cores.
++    processor_count = 6;
++  }
++  const int32_t wanted = REXCVAR_GET(vulkan_pipeline_creation_threads);
++  if (wanted == 0) {
++    return 1;
++  }
++  if (wanted > 0) {
++    return std::min(uint32_t(wanted), processor_count);
++  }
++#if REX_PLATFORM_ANDROID
++  if (blocking) {
++    return processor_count;
++  }
++#endif
++  return std::max(processor_count * 3 / 4, uint32_t(1));
++}
++
+ #if REX_PLATFORM_ANDROID || REX_PLATFORM_WIN32 || REX_PLATFORM_LINUX
+ constexpr int64_t kAndroidPipelineCacheSaveIntervalSeconds = 120;
+ // With vulkan_pipeline_cache_save_idle, during play only as a last resort.
+@@ -561,13 +584,7 @@ bool VulkanPipelineCache::Initialize() {
+   specialize_texture_signs_ = REXCVAR_GET(vulkan_specialize_texture_signs);
+   specialize_vertex_endian_ = REXCVAR_GET(vulkan_specialize_vertex_endian);
+ 
+-  shader_translator_ = std::make_unique<SpirvShaderTranslator>(
+-      SpirvShaderTranslator::Features(vulkan_device),
+-      render_target_cache_.msaa_2x_attachments_supported(),
+-      render_target_cache_.msaa_2x_no_attachments_supported(), edram_fragment_shader_interlock,
+-      render_target_cache_.draw_resolution_scale_x(),
+-      render_target_cache_.draw_resolution_scale_y(), specialize_texture_signs_,
+-      uint32_t(REXCVAR_GET(vulkan_fast_shader_math)), specialize_vertex_endian_);
++  shader_translator_ = CreateShaderTranslator();
+ 
+   if (edram_fragment_shader_interlock) {
+     std::vector<uint8_t> depth_only_fragment_shader_code =
+@@ -681,6 +698,7 @@ pipeline_cache_file::DeviceIdentity VulkanPipelineCache::GetAndroidDeviceIdentit
+   identity.driver_version = properties.driverVersion;
+   std::memcpy(identity.pipeline_cache_uuid, properties.pipelineCacheUUID,
+               sizeof(identity.pipeline_cache_uuid));
++  identity.shader_version = SpirvShaderTranslator::Modification::kVersion;
+   return identity;
+ }
+ 
+@@ -862,6 +880,16 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+         ++pipeline_storage_read_count;
+       }
+       pipeline_stored_descriptions.resize(pipeline_storage_read_count);
++      // Stores written before the vertex byte order became a part of the description list nearly everything twice. The
++      // game no longer asks for the one without it. Should it do so, that one is added again and then stays.
++      std::unordered_map<PipelineDescription, uint32_t, PipelineDescription::Hasher> times_stored;
++      if (specialize_vertex_endian_) {
++        times_stored.reserve(pipeline_storage_read_count);
++        for (const PipelineStoredDescription& stored : pipeline_stored_descriptions) {
++          ++times_stored[stored.description];
++        }
++      }
++      size_t pipeline_storage_skipped_outdated_count = 0;
+       size_t pipeline_storage_kept_count = 0;
+       size_t pipeline_storage_skipped_unsupported_count = 0;
+       size_t pipeline_storage_skipped_corrupted_count = 0;
+@@ -881,6 +909,15 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+           ++pipeline_storage_skipped_unsupported_count;
+           continue;
+         }
++        if (specialize_vertex_endian_ && !pipeline_stored_description.description.vertex_endian_8in32 &&
++            times_stored[pipeline_stored_description.description] == 1) {
++          PipelineDescription with_byte_order = pipeline_stored_description.description;
++          with_byte_order.vertex_endian_8in32 = 1;
++          if (times_stored.contains(with_byte_order)) {
++            ++pipeline_storage_skipped_outdated_count;
++            continue;
++          }
++        }
+         pipeline_stored_descriptions[pipeline_storage_kept_count++] = pipeline_stored_description;
+         // Mark the shader modifications as needed for translation.
+         shader_translations_needed.emplace(
+@@ -894,6 +931,10 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+       }
+       pipeline_storage_valid_count = pipeline_storage_read_count;
+       pipeline_stored_descriptions.resize(pipeline_storage_kept_count);
++      if (pipeline_storage_skipped_outdated_count) {
++        REXGPU_INFO("SHADERSTORAGE {} outdated pipelines left out, {} kept",
++                    pipeline_storage_skipped_outdated_count, pipeline_storage_kept_count);
++      }
+       if (pipeline_storage_skipped_unsupported_count || pipeline_storage_skipped_corrupted_count) {
+         REXGPU_INFO(
+             "VulkanPipelineCache: Pipeline storage filtering kept {} descriptions (skipped {} "
+@@ -975,26 +1016,82 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   shader_storage_steps_total.store(
+       uint32_t(shader_translations_needed.size() + pipeline_stored_descriptions.size()),
+       std::memory_order_relaxed);
+-  for (const std::pair<uint64_t, uint64_t>& translation_needed : shader_translations_needed) {
+-    shader_storage_steps_done.fetch_add(1, std::memory_order_relaxed);
+-    auto shader_it = shaders_.find(translation_needed.first);
+-    if (shader_it == shaders_.end()) {
+-      continue;
+-    }
+-    auto* shader = shader_it->second;
+-    if (!shader->is_ucode_analyzed()) {
+-      shader->AnalyzeUcode(ucode_disasm_buffer_);
++  const auto translation_start = std::chrono::steady_clock::now();
++  // All the variants of one shader go to one thread, as they change the shader.
++  struct ShaderTranslations {
++    VulkanShader* shader;
++    std::vector<uint64_t> modifications;
++  };
++  std::vector<ShaderTranslations> shader_translations;
++  {
++    uint64_t last_hash = 0;
++    for (const std::pair<uint64_t, uint64_t>& translation_needed : shader_translations_needed) {
++      auto shader_it = shaders_.find(translation_needed.first);
++      if (shader_it == shaders_.end()) {
++        shader_storage_steps_done.fetch_add(1, std::memory_order_relaxed);
++        continue;
++      }
++      if (shader_translations.empty() || last_hash != translation_needed.first) {
++        shader_translations.push_back({static_cast<VulkanShader*>(shader_it->second), {}});
++        last_hash = translation_needed.first;
++      }
++      shader_translations.back().modifications.push_back(translation_needed.second);
+     }
+-    bool translation_is_new = false;
+-    auto* translation = static_cast<VulkanShader::VulkanTranslation*>(
+-        shader->GetOrCreateTranslation(translation_needed.second, &translation_is_new));
+-    if (!translation->is_translated() &&
+-        !TranslateAnalyzedShader(*shader_translator_, *translation)) {
+-      if (translation_is_new) {
+-        shader->DestroyTranslation(translation_needed.second);
++  }
++  std::atomic<size_t> next_translation_index(0);
++  auto translation_worker = [&](SpirvShaderTranslator& translator, string::StringBuffer& disasm_buffer) {
++    while (true) {
++      const size_t index = next_translation_index.fetch_add(1);
++      if (index >= shader_translations.size()) {
++        break;
++      }
++      VulkanShader* shader = shader_translations[index].shader;
++      if (!shader->is_ucode_analyzed()) {
++        shader->AnalyzeUcode(disasm_buffer);
++      }
++      for (const uint64_t modification : shader_translations[index].modifications) {
++        bool translation_is_new = false;
++        auto* translation = static_cast<VulkanShader::VulkanTranslation*>(
++            shader->GetOrCreateTranslation(modification, &translation_is_new));
++        if (!translation->is_translated() && !TranslateAnalyzedShader(translator, *translation)) {
++          if (translation_is_new) {
++            shader->DestroyTranslation(modification);
++          }
++        }
++        shader_storage_steps_done.fetch_add(1, std::memory_order_relaxed);
+       }
+     }
++  };
++  const size_t translation_thread_count =
++      std::min(size_t(GetStorageThreadCount(blocking)), shader_translations.size());
++  if (translation_thread_count <= 1) {
++    translation_worker(*shader_translator_, ucode_disasm_buffer_);
++  } else {
++    std::vector<std::unique_ptr<rex::thread::Thread>> translation_threads;
++    for (size_t i = 0; i < translation_thread_count; ++i) {
++      std::unique_ptr<rex::thread::Thread> translation_thread =
++          rex::thread::Thread::Create({}, [this, &translation_worker]() {
++            const std::unique_ptr<SpirvShaderTranslator> translator = CreateShaderTranslator();
++            string::StringBuffer disasm_buffer;
++            translation_worker(*translator, disasm_buffer);
++          });
++      assert_not_null(translation_thread);
++      translation_thread->set_name("Vulkan Shaders");
++      translation_threads.push_back(std::move(translation_thread));
++    }
++    for (const auto& translation_thread : translation_threads) {
++      rex::thread::Wait(translation_thread.get(), false);
++    }
+   }
++  REXGPU_INFO("SHADERSTORAGE {} shaders translated in {} ms on {} threads, {} ms before that",
++              shader_translations_needed.size(),
++              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
++                                                                    translation_start)
++                  .count(),
++              std::max(translation_thread_count, size_t(1)),
++              std::chrono::duration_cast<std::chrono::milliseconds>(translation_start -
++                                                                    shader_storage_load_start)
++                  .count());
+ 
+   // Create the pipelines.
+   std::vector<PipelineCreationArguments> pipeline_creations;
+@@ -1041,26 +1138,10 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+       std::lock_guard<std::mutex> lock(creation_request_lock_);
+       startup_loading_ = true;
+     }
+-    uint32_t logical_processor_count = rex::thread::logical_processor_count();
+-    if (!logical_processor_count) {
+-      // Pick some reasonable amount if couldn't determine the number of cores.
+-      logical_processor_count = 6;
+-    }
+-    size_t creation_thread_count;
+-    if (REXCVAR_GET(vulkan_pipeline_creation_threads) == 0) {
+-      creation_thread_count = 1;
+-    } else if (REXCVAR_GET(vulkan_pipeline_creation_threads) < 0) {
+-      creation_thread_count = std::max(logical_processor_count * 3 / 4, uint32_t(1));
+-    } else {
+-      creation_thread_count = std::min(uint32_t(REXCVAR_GET(vulkan_pipeline_creation_threads)),
+-                                       logical_processor_count);
+-    }
+-    if (!blocking) {
+-      // Vulkan currently doesn't support deferred pipeline handles at draw time,
+-      // so complete preload creation regardless of blocking mode.
+-      creation_thread_count = std::max(creation_thread_count, size_t(1));
+-    }
+-    creation_thread_count = std::min(creation_thread_count, pipeline_creations.size());
++    // Vulkan currently doesn't support deferred pipeline handles at draw time,
++    // so complete preload creation regardless of blocking mode.
++    const size_t creation_thread_count =
++        std::min(size_t(GetStorageThreadCount(blocking)), pipeline_creations.size());
+ 
+     std::atomic<size_t> next_creation_index(0);
+     std::atomic<size_t> created_pipeline_count(0);
+@@ -1835,6 +1916,17 @@ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
+   }
+ }
+ 
++std::unique_ptr<SpirvShaderTranslator> VulkanPipelineCache::CreateShaderTranslator() const {
++  return std::make_unique<SpirvShaderTranslator>(
++      SpirvShaderTranslator::Features(command_processor_.GetVulkanDevice()),
++      render_target_cache_.msaa_2x_attachments_supported(),
++      render_target_cache_.msaa_2x_no_attachments_supported(),
++      render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock,
++      render_target_cache_.draw_resolution_scale_x(),
++      render_target_cache_.draw_resolution_scale_y(), specialize_texture_signs_,
++      uint32_t(REXCVAR_GET(vulkan_fast_shader_math)), specialize_vertex_endian_);
++}
++
+ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& translator,
+                                                   VulkanShader::VulkanTranslation& translation) {
+   VulkanShader& shader = static_cast<VulkanShader&>(translation.shader());
+@@ -1857,6 +1949,7 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
+   if (shader.EnterBindingLayoutUserUIDSetup()) {
+     // Obtain the unique IDs of the binding layout if there are any texture
+     // bindings, for invalidation in the command processor.
++    std::lock_guard<std::mutex> layout_lock(layouts_mutex_);
+     size_t texture_binding_layout_uid = kLayoutUIDEmpty;
+     const std::vector<VulkanShader::TextureBinding>& texture_bindings =
+         shader.GetTextureBindingsAfterTranslation();

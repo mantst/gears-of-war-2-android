@@ -1,0 +1,215 @@
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 806a22a..702c4b5 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -440,6 +440,7 @@ class VulkanTextureCache final : public TextureCache {
+   void ShutdownScaledResolveBuffer();
+ 
+   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
++  uint32_t GetLeftOutLevels(const TextureKey& key) const;
+ 
+   void GetTextureUsageMasks(VulkanTexture::Usage usage, VkPipelineStageFlags& stage_mask,
+                             VkAccessFlags& access_mask, VkImageLayout& layout);
+@@ -467,6 +468,7 @@ class VulkanTextureCache final : public TextureCache {
+   static const HostFormatPair kHostFormatDXNUnaligned;
+   static const HostFormatPair kHostFormatDXT5AUnaligned;
+   HostFormatPair host_formats_[64];
++  bool smaller_unpacked_textures_ = false;
+ 
+   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
+   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 7a90846..9cdc89a 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -443,6 +443,14 @@ void TextureCache::BeginFrame() {
+   // sure bindings are reset so a new attempt will surely be made if the texture
+   // is requested again.
+   ResetTextureBindings();
++#if REX_PLATFORM_ANDROID
++  static uint64_t logged_at = 0;
++  const uint64_t now = rex::chrono::Clock::QueryHostUptimeMillis();
++  if (now >= logged_at + 10000) {
++    logged_at = now;
++    REXGPU_INFO("TEXTURESIZE {} MB in {} textures", textures_total_host_memory_usage_ >> 20, textures_.size());
++  }
++#endif
+ }
+ 
+ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index 55f29cb..aea8b66 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -37,8 +37,14 @@
+ #include "pass_timing.h"
+ 
+ REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
++REXCVAR_DEFINE_INT32(vulkan_smaller_unpacked_textures, -1, "GPU/Vulkan",
++                     "Leave out mip level 0 of large block-compressed textures unpacked on the "
++                     "host: -1 = on for Android with less than 7 GiB RAM, 0 = off, 1 = on")
++    .range(-1, 1)
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ #if REX_PLATFORM_ANDROID
++#include <cstdio>
+ #include <mutex>
+ #include <unordered_set>
+ 
+@@ -135,6 +141,24 @@ constexpr VkFormat kInvalidTextureFetchFallbackFormat = VK_FORMAT_R8G8B8A8_UNORM
+ const VkClearColorValue kInvalidTextureFetchFallbackColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
+ 
+ #if REX_PLATFORM_ANDROID
++uint64_t ReadAndroidMemTotalKiB() {
++  std::FILE* file = std::fopen("/proc/meminfo", "r");
++  if (!file) {
++    return 0;
++  }
++  uint64_t mem_total_kib = 0;
++  char line[256];
++  while (std::fgets(line, sizeof(line), file)) {
++    unsigned long long kib = 0;
++    if (std::sscanf(line, "MemTotal: %llu", &kib) == 1) {
++      mem_total_kib = uint64_t(kib);
++      break;
++    }
++  }
++  std::fclose(file);
++  return mem_total_kib;
++}
++
+ struct AndroidTextureFormatUse {
+   xenos::TextureFormat format;
+   bool is_signed;
+@@ -834,7 +858,17 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
+   uint32_t mip_min_level, mip_max_level;
+   texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                  &mip_min_level, &mip_max_level);
+-  parameters.mip_min_level = mip_min_level;
++  uint32_t host_mip_min_level = mip_min_level;
++  if (smaller_unpacked_textures_ && host_mip_min_level) {
++    TextureKey texture_key;
++    BindingInfoFromFetchConstant(fetch, texture_key, nullptr);
++    if (texture_key.is_valid) {
++      uint32_t left_out_levels = GetLeftOutLevels(texture_key);
++      host_mip_min_level =
++          host_mip_min_level > left_out_levels ? host_mip_min_level - left_out_levels : 0;
++    }
++  }
++  parameters.mip_min_level = host_mip_min_level;
+   bool has_mips = mip_max_level > mip_min_level;
+   int32_t anisotropic_override = REXCVAR_GET(anisotropic_override);
+   if (anisotropic_override > -1 && anisotropic_override < 6 && has_mips &&
+@@ -1259,16 +1293,17 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
+   if (key.dimension == xenos::DataDimension::kCube) {
+     image_create_info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+   }
++  const uint32_t left_out_levels = GetLeftOutLevels(key);
+   image_create_info.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+   image_create_info.format = formats[0];
+-  image_create_info.extent.width = key.GetWidth();
+-  image_create_info.extent.height = key.GetHeight();
++  image_create_info.extent.width = std::max(key.GetWidth() >> left_out_levels, UINT32_C(1));
++  image_create_info.extent.height = std::max(key.GetHeight() >> left_out_levels, UINT32_C(1));
+   if (key.scaled_resolve) {
+     image_create_info.extent.width *= draw_resolution_scale_x();
+     image_create_info.extent.height *= draw_resolution_scale_y();
+   }
+   image_create_info.extent.depth = is_3d ? depth_or_array_size : 1;
+-  image_create_info.mipLevels = key.mip_max_level + 1;
++  image_create_info.mipLevels = key.mip_max_level + 1 - left_out_levels;
+   image_create_info.arrayLayers = is_3d ? 1 : depth_or_array_size;
+   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
+   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+@@ -1329,6 +1364,14 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+                                                                bool load_mips) {
+   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
+   TextureKey texture_key = vulkan_texture.key();
++  const uint32_t left_out_levels = GetLeftOutLevels(texture_key);
++  if (left_out_levels && !load_mips) {
++    // Guest level 0 is left out of the host image, so there is nothing to load.
++    if (load_base) {
++      vulkan_texture.SetLastCompleteFrame(command_processor_.GetCurrentFrame());
++    }
++    return true;
++  }
+   struct DetailScope {
+     ~DetailScope() { SetDispatchDetail({}); }
+   } detail_scope;
+@@ -1406,7 +1449,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   uint32_t block_width = guest_format_info->block_width;
+   uint32_t block_height = guest_format_info->block_height;
+   uint32_t bytes_per_block = guest_format_info->bytes_per_block();
+-  uint32_t level_first = load_base ? 0 : 1;
++  uint32_t level_first = (load_base && !left_out_levels) ? 0 : 1;
+   uint32_t level_last = load_mips ? texture_key.mip_max_level : 0;
+   assert_true(level_first <= level_last);
+   uint32_t level_packed = guest_layout.packed_level;
+@@ -1932,7 +1975,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+     copy_region.bufferRowLength = level_host_layout.x_pitch_blocks * host_block_width;
+     copy_region.bufferImageHeight = level_host_layout.y_pitch_blocks * host_block_height;
+     copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+-    copy_region.imageSubresource.mipLevel = level;
++    copy_region.imageSubresource.mipLevel = level - left_out_levels;
+     copy_region.imageSubresource.baseArrayLayer = 0;
+     copy_region.imageSubresource.layerCount = array_size;
+     copy_region.imageOffset.x = 0;
+@@ -4017,6 +4060,23 @@ bool VulkanTextureCache::Initialize() {
+     max_anisotropy_ = xenos::AnisoFilter::kDisabled;
+   }
+ 
++  const int32_t smaller_unpacked_setting = REXCVAR_GET(vulkan_smaller_unpacked_textures);
++  uint64_t memory_mb = 0;
++#if REX_PLATFORM_ANDROID
++  const uint64_t memory_kib = ReadAndroidMemTotalKiB();
++  memory_mb = memory_kib >> 10;
++  if (smaller_unpacked_setting < 0) {
++    smaller_unpacked_textures_ = memory_kib > 0 && memory_kib < (UINT64_C(7) << 20);
++  } else {
++    smaller_unpacked_textures_ = smaller_unpacked_setting > 0;
++  }
++#else
++  smaller_unpacked_textures_ = smaller_unpacked_setting > 0;
++#endif
++  REXGPU_INFO(
++      "TEXTURESIZE largest level of unpacked textures left out: {} (memory {} MB, setting {})",
++      smaller_unpacked_textures_, memory_mb, smaller_unpacked_setting);
++
+   return true;
+ }
+ 
+@@ -4060,6 +4120,34 @@ const VulkanTextureCache::HostFormatPair& VulkanTextureCache::GetHostFormatPair(
+   }
+ }
+ 
++uint32_t VulkanTextureCache::GetLeftOutLevels(const TextureKey& key) const {
++  if (!smaller_unpacked_textures_) {
++    return 0;
++  }
++  if ((key.dimension != xenos::DataDimension::k2DOrStacked &&
++       key.dimension != xenos::DataDimension::kCube) ||
++      key.scaled_resolve || !key.mip_page || key.mip_max_level < 1 ||
++      std::max(key.GetWidth(), key.GetHeight()) < 256) {
++    return 0;
++  }
++  const FormatInfo* format_info = FormatInfo::Get(key.format);
++  if (!format_info || format_info->block_width <= 1 || format_info->block_height <= 1) {
++    return 0;
++  }
++  const HostFormatPair& host_format_pair = GetHostFormatPair(key);
++  if (host_format_pair.format_unsigned.format == VK_FORMAT_UNDEFINED &&
++      host_format_pair.format_signed.format == VK_FORMAT_UNDEFINED) {
++    return 0;
++  }
++  if ((host_format_pair.format_unsigned.format != VK_FORMAT_UNDEFINED &&
++       host_format_pair.format_unsigned.block_compressed) ||
++      (host_format_pair.format_signed.format != VK_FORMAT_UNDEFINED &&
++       host_format_pair.format_signed.block_compressed)) {
++    return 0;
++  }
++  return 1;
++}
++
+ void VulkanTextureCache::GetTextureUsageMasks(VulkanTexture::Usage usage,
+                                               VkPipelineStageFlags& stage_mask,
+                                               VkAccessFlags& access_mask, VkImageLayout& layout) {

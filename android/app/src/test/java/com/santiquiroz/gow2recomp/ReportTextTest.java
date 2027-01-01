@@ -25,6 +25,15 @@ public class ReportTextTest {
     }
 
     @Test
+    public void driverNamesAreBlankedAndAppVersionsStay() {
+        String text = ReportText.build("0.4.23.3", "Maker Model", "chip", "8 GB", "15", "by some.one@example.org",
+                "/home/somebody/driver", "", "", "What?", "Where?");
+        assertTrue(text.contains("App: 0.4.23.3\n"));
+        assertTrue(text.contains("GPU driver: by <email>\n"));
+        assertTrue(text.contains("GPU in the last log: /home/<user>/driver\n"));
+    }
+
+    @Test
     public void theLogIsShortenedUntilTheLinkFits() {
         LogExcerpt log = new LogExcerpt();
         for (int i = 10; i < 30; i++) {

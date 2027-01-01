@@ -13,6 +13,7 @@ constexpr uint16_t kStart = 0x0010;
 constexpr uint16_t kLeftStick = 0x0040;
 constexpr uint16_t kRightStick = 0x0080;
 constexpr int64_t kQuitHoldMs = 700;
+constexpr uint64_t kOpenHoldMs = 1000;
 constexpr std::array<Command, 4> kDirections{
     Command::kUp, Command::kDown, Command::kLeft, Command::kRight};
 
@@ -139,11 +140,18 @@ std::vector<Command> PadReader::Update(const PadSample& pad, int64_t now_ms) {
   return commands;
 }
 
-bool PadReader::ToggleChord(const PadSample& pad, int64_t now_ms) {
+bool PadReader::ToggleChord(const PadSample& pad, int64_t now_ms, bool buttons, bool sticks) {
   // Both gates see every sample; each fires once per press. The sticks fire as soon as both are down.
-  const bool buttons = chord_.Update(HasButton(pad, kBack), HasButton(pad, kStart), now_ms);
-  const bool sticks = stick_chord_.Update(HasButton(pad, kLeftStick), HasButton(pad, kRightStick), now_ms, 0);
-  return buttons || sticks;
+  const bool by_buttons = chord_.Update(HasButton(pad, kBack), HasButton(pad, kStart), now_ms);
+  const bool by_sticks = stick_chord_.Update(HasButton(pad, kLeftStick), HasButton(pad, kRightStick), now_ms, 0);
+  return (by_buttons && buttons) || (by_sticks && sticks);
+}
+
+bool PadReader::OpenHold(const PadSample& pad, int64_t now_ms, bool allowed) {
+  const bool back = HasButton(pad, kBack);
+  // Another button belongs to a different shortcut.
+  if (back && (!allowed || pad.buttons != kBack)) open_hold_.latched_ = true;
+  return open_hold_.Update(back, back, now_ms, kOpenHoldMs);
 }
 
 void PadReader::Reset(const PadSample& pad) {
@@ -154,6 +162,8 @@ void PadReader::Reset(const PadSample& pad) {
   chord_.latched_ = HasButton(pad, kBack) || HasButton(pad, kStart);
   stick_chord_ = {};
   stick_chord_.latched_ = HasButton(pad, kLeftStick) || HasButton(pad, kRightStick);
+  open_hold_ = {};
+  open_hold_.latched_ = HasButton(pad, kBack);
   quit_holding_ = false;
   quit_latched_ = HasButton(pad, kBack);
   quit_cancelled_ = false;

@@ -3,15 +3,19 @@
 // A game-style PC Options menu sharing the runtime's ImGui context.
 #include "gow2_options_overlay.h"
 #include "gow2_pause.h"
+#include "gow2_shader_list.h"
 #include "gow2_android_devices.h"
 #include "gow2_host_ui.h"
 #include "gow2_options_actions.h"
+#include "gow2_collectibles.h"
 #include "gow2_options_input.h"
 #include "gow2_touch_controls.h"
+#include "gow2_touch_draw.h"
 #include "gow2_touch_model.h"
 #include "gow2_cine_hint.h"
 #include "gow2_coop_requests.h"
 #include "gow2_cine_hint_plan.h"
+#include "gow2_gears_style.h"
 #include "gow2_input_activity.h"
 #include "gow2_prompt_swap.h"
 #if !defined(__ANDROID__)
@@ -35,6 +39,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -44,8 +49,12 @@
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
+#include <rex/system/achievement_manager.h>
+#include <rex/system/kernel_state.h>
 #include <rex/ui/imgui_dialog.h>
+#include <rex/ui/imgui_drawer.h>
 #include <rex/ui/keybinds.h>
+#include <rex/ui/overlay/achievement_icon_cache.h>
 #include <rex/ui/virtual_key.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
@@ -63,13 +72,24 @@ constexpr ImU32 kBlue = IM_COL32(106, 168, 232, 255);
 TextId PageTitle(Page page) {
   if (page == Page::kHost) return TextId::kPageHost;
   if (page == Page::kPadButtons) return TextId::kPagePadButtons;
+  if (page == Page::kKeyboardMouse) return TextId::kPageKeyboardMouse;
   if (page == Page::kTexturePackBuilder) return TextId::kPageTexturePackBuilder;
   return TextId::kPageKeybinds;
 }
 ImFont* g_regular = nullptr;
 ImFont* g_bold = nullptr;
+ImFont* g_typewriter = nullptr;  // large, for the screen while shaders are prepared
 float MenuScale() {
   return static_cast<float>(rex::cvar::Query<int32_t>("gow2_menu_scale")) / 100.f;
+}
+
+// The whole screen: a window clips its drawing a little inside its own edges, where the game would show through.
+void CoverScreen(ImDrawList* draw, ImU32 color) {
+  const ImVec2 size = ImGui::GetIO().DisplaySize;
+  const ImVec2 min{-8.f, -8.f}, max{size.x + 8.f, size.y + 8.f};
+  draw->PushClipRect(min, max, false);
+  draw->AddRectFilled(min, max, color);
+  draw->PopClipRect();
 }
 
 void ApplyMenuStyleScale() {
@@ -95,6 +115,52 @@ bool g_shutdown = false;
 uint64_t g_closed = 0;
 uint64_t g_generation = 0;
 
+#if defined(__ANDROID__)
+constexpr float kWider = 1.12f;    // the game's menu text is wide
+constexpr float kSpacing = 1.14f;  // typewriter
+constexpr ImU32 kLine = IM_COL32(170, 164, 156, 170);
+
+std::string Uppercase(std::string_view text);
+
+// Typewriter capitals, made smaller to fit `width`. Returns the size used.
+float DrawTypewriter(ImDrawList* draw, std::string_view text, float size, float left, float width, float middle,
+                     ImU32 color, bool centred) {
+  ImFont* font = g_typewriter ? g_typewriter : g_bold ? g_bold : ImGui::GetFont();
+  const std::string capitals = Uppercase(text);
+  const float full = gears_style::TypewriterWidth(font, capitals.c_str(), kSpacing);
+  size = std::min(size, width / std::max(full, .01f));
+  const float centre = centred ? left + width * .5f : left + full * size * .5f;
+  gears_style::Typewriter(draw, font, size, centre, middle - size * .56f, color, capitals.c_str(), kSpacing);
+  return size;
+}
+
+// The main button is the game's red band, the others lie between two grey lines.
+bool DrawButton(const char* label, ImVec2 size, bool primary = false) {
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::InvisibleButton(label, size);
+  const bool held = ImGui::IsItemActive();
+  auto* draw = ImGui::GetWindowDrawList();
+  const ImVec2 max{pos.x + size.x, pos.y + size.y};
+  const float fade = std::min(size.x * .22f, 60.f);
+  if (primary) {
+    gears_style::Band(draw, pos, max, fade, fade);
+    if (held) gears_style::FadedBox(draw, pos, max, IM_COL32(255, 120, 90, 60), fade, fade);
+  } else {
+    if (held) gears_style::FadedBox(draw, pos, max, IM_COL32(255, 255, 255, 45), fade, fade);
+    gears_style::Lines(draw, pos, max, kLine, fade, fade);
+  }
+  std::string_view words(label);
+  words = words.substr(0, words.find("##"));
+  const float font = ImGui::GetFontSize(), middle = pos.y + size.y * .5f;
+  if (words.size() > 2) {
+    DrawTypewriter(draw, words, font * 1.02f, pos.x + size.x * .06f, size.x * .88f, middle, kWhite, true);
+  } else {  // a key of the keyboard
+    const float width = ImGui::CalcTextSize(words.data(), words.data() + words.size()).x;
+    draw->AddText({pos.x + (size.x - width) * .5f, middle - font * .5f}, kWhite, words.data(), words.data() + words.size());
+  }
+  return clicked;
+}
+#else
 bool DrawButton(const char* label, ImVec2 size, bool primary = false) {
   ImGui::PushStyleColor(ImGuiCol_Button,primary ? ImGui::ColorConvertU32ToFloat4(kRed) : ImVec4(1.f,1.f,1.f,.08f));
   ImGui::PushStyleColor(ImGuiCol_ButtonHovered,primary ? ImGui::ColorConvertU32ToFloat4(IM_COL32(205,40,42,255)) : ImVec4(1.f,1.f,1.f,.14f));
@@ -106,6 +172,7 @@ bool DrawButton(const char* label, ImVec2 size, bool primary = false) {
   ImGui::PopStyleColor(4);
   return clicked;
 }
+#endif
 
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -115,7 +182,7 @@ int64_t NowMs() {
 PadSample CurrentPad() {
   const auto pad = ReadHostPad();
   if (!pad.connected) return {};
-  return {pad.buttons, pad.lx, pad.ly};
+  return {pad.buttons, pad.lx, pad.ly, pad.ry};
 }
 
 // The pad plus the shortcut buttons as the controller events report them.
@@ -174,16 +241,46 @@ void PushFont(float size, bool bold = false) {
 
 void DrawText(ImVec2 pos, std::string_view text, float size, ImU32 color, bool bold = false) {
   PushFont(size, bold);
+#if defined(__ANDROID__)
+  auto* draw = ImGui::GetWindowDrawList();
+  const int first = draw->VtxBuffer.Size;
+  draw->AddText(ImGui::GetFont(), size, pos, color, text.data(), text.data() + text.size());
+  gears_style::Stretch(draw, first, pos.x, kWider);
+#else
   ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), size, pos, color,
                                     text.data(), text.data() + text.size());
+#endif
   ImGui::PopFont();
+}
+
+// The middle of the letters themselves on `centre`, not that of their line, and not moved to whole units.
+void DrawCentred(ImVec2 centre, std::string_view text, float size, ImU32 color, bool bold = false) {
+  auto* draw = ImGui::GetWindowDrawList();
+  const int first = draw->VtxBuffer.Size;
+  DrawText({std::floor(centre.x), std::floor(centre.y - size * .5f)}, text, size, color, bold);
+  if (draw->VtxBuffer.Size == first) return;
+  ImVec2 min = draw->VtxBuffer[first].pos, max = min;
+  for (int i = first; i < draw->VtxBuffer.Size; ++i) {
+    const ImVec2 pos = draw->VtxBuffer[i].pos;
+    min = {std::min(min.x, pos.x), std::min(min.y, pos.y)};
+    max = {std::max(max.x, pos.x), std::max(max.y, pos.y)};
+  }
+  const ImVec2 move{centre.x - (min.x + max.x) * .5f, centre.y - (min.y + max.y) * .5f};
+  for (int i = first; i < draw->VtxBuffer.Size; ++i) {
+    draw->VtxBuffer[i].pos.x += move.x;
+    draw->VtxBuffer[i].pos.y += move.y;
+  }
 }
 
 float TextWidth(std::string_view text, float size, bool bold = false) {
   PushFont(size, bold);
   const float width = ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
   ImGui::PopFont();
+#if defined(__ANDROID__)
+  return width * kWider;
+#else
   return width;
+#endif
 }
 
 std::string ElideMiddle(std::string_view text, float width, float font) {
@@ -314,6 +411,8 @@ Device StartingDevice(OpenSource source, bool touch_controls) {
 
 class OptionsOverlay;
 OptionsOverlay* g_overlay = nullptr;
+// The menu lives on the UI thread; only SaveOpenMenuForAway comes from another one.
+std::recursive_timed_mutex g_menu_mutex;
 
 class OptionsOverlay final : public rex::ui::ImGuiDialog {
  public:
@@ -332,6 +431,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 
   ~OptionsOverlay() override {
+    std::lock_guard menu_lock(g_menu_mutex);
     rex::ui::UnregisterBind("bind_pc_options");
     rex::ui::UnregisterBind("bind_coop_go_to_player1");
     CloseForShutdown();
@@ -352,6 +452,8 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     RestoreHostChange();
     releasing_ = false;
     open_ = true;
+    journal_stats_ = collectibles::LoadStats(values_.paths().user_data_root);
+    journal_tab_scroll_delta_ = 0.f;
     focus_ = scroll_selection_ = true;
     last_input_ms_ = NowMs();
     device_ = StartingDevice(source, touch_);
@@ -363,6 +465,14 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (notify_game_) NotifyUi(true);
     reader_.Reset(ShortcutPad());
     REXLOG_INFO("PCOPTIONS open ({})", SourceName(source));
+  }
+
+  // Android may end an app in the background at any time. The changes stay marked as unsaved, so the player can
+  // still discard them after coming back: CloseMenu then writes the old values again.
+  void SaveForAway() {
+    if (!open_ || state_.touched.empty() || values_.paths().config_path.empty()) return;
+    if (SaveRows(values_.paths().config_path, state_.touched, nullptr))
+      saved_away_.insert(state_.touched.begin(), state_.touched.end());
   }
 
   void Toggle(OpenSource source) {
@@ -388,7 +498,10 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 
   void CloseMenu() {
     if (!open_) return;
+    if (!saved_away_.empty()) SaveRows(values_.paths().config_path, saved_away_, nullptr);
+    saved_away_.clear();
     open_ = false;
+    journal_view_ = JournalView::kNone;
 #if defined(__ANDROID__)
     layout_editor_.reset();
 #endif
@@ -404,6 +517,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 
   void CloseForShutdown() {
     CloseMenu();
+    achievement_icons_.reset();
     ReleaseInput(false);
   }
 
@@ -414,6 +528,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 #endif
   void OnDraw(ImGuiIO& io) override {
+    std::lock_guard menu_lock(g_menu_mutex);
     ApplyMenuStyleScale();
     pad_ = CurrentPad();
     CheckCoopCombo();
@@ -421,7 +536,17 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     PadSample chord_pad = pad_;
     chord_pad.buttons |= RawMenuButtons() | TakeStickPress();
     NoteShortcutButtons(pad_.buttons, RawMenuButtons());
+#if defined(__ANDROID__)
+    const std::string shortcut = rex::cvar::Query<std::string>("gow2_menu_shortcut");
+    const bool any = shortcut == "any";
+    if (reader_.ToggleChord(chord_pad, now, any || shortcut == "select_start", any || shortcut == "sticks"))
+      Toggle(OpenSource::kChord);
+    // Online, holding Back shows the scoreboard.
+    const bool hold = (any || shortcut == "hold_select") && !open_ && !pause::InNetworkSession();
+    if (reader_.OpenHold(chord_pad, now, hold)) OpenMenu(OpenSource::kChord);
+#else
     if (reader_.ToggleChord(chord_pad, now)) Toggle(OpenSource::kChord);
+#endif
     ObserveHostResult();
 #ifdef _WIN32
     ObserveTextureBuild();
@@ -461,6 +586,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     REXLOG_INFO("PCOPTIONS shortcut buttons: menu {:02X} controller {:02X}",
                 pad & kShortcutButtons, raw & kShortcutButtons);
   }
+  std::set<std::string, std::less<>> saved_away_;
   uint32_t shortcut_seen_ = 0;
   int shortcut_logged_ = 0;
 
@@ -495,6 +621,22 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       return;
     }
 #endif
+    if (journal_view_ != JournalView::kNone) {
+      HandleJournalCommand(command);
+      return;
+    }
+    // On the Journal tab, Down past the last action row scrolls through the inline statistics list.
+    if (state_.page == Page::kMain && state_.prompt == Prompt::kNone && CurrentTabIsJournal()) {
+      const auto rows = Rows(state_, Catalog(), values_, context_.ctx);
+      if (command == Command::kDown && !rows.empty() && state_.row >= static_cast<int>(rows.size()) - 1) {
+        journal_tab_scroll_delta_ += 64.f;
+        return;
+      }
+      if (command == Command::kUp && journal_tab_scroll_y_ > 2.f) {
+        journal_tab_scroll_delta_ -= 64.f;
+        return;
+      }
+    }
     scroll_selection_ = true;
     if (LauncherPlays(command)) { Play(); return; }
 #if defined(__ANDROID__)
@@ -682,9 +824,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       MarkSaved(state_, Catalog(), values_);
       closed_host_original_.reset();
     }
-    const auto filename = values_.paths().config_path.filename().u8string();
-    toast_ = std::string(T(ok ? TextId::kSaved : TextId::kSaveFailed)) + (ok ? " " : ": ") +
-        (ok ? std::string(filename.begin(),filename.end()) : error);
+    toast_ = std::string(T(ok ? TextId::kSaved : TextId::kSaveFailed)) + (ok ? "" : ": " + error);
     toast_until_ = NowMs() + 3000;
     return ok;
   }
@@ -693,9 +833,19 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
 
   void RunAction(const std::string& id) {
     REXLOG_INFO("PCOPTIONS action {}", id);
+    if (id == "gow2_view_achievements") { OpenAchievementsView(); return; }
+    if (id == "gow2_view_collectibles") { OpenCollectiblesView(); return; }
 #if defined(__ANDROID__)
     if (id == "touch_layout_edit") { BeginLayoutEdit(); return; }
     if (id == "report_problem") { rex::glue::ShowProblemReport(); return; }
+    if (id == "delete_shaders") {
+      const bool ok = rex::glue::DeleteCompiledShaders();
+      const bool es = context_.ctx.lang == Lang::kEs;
+      toast_ = ok ? (es ? "Borrados. El próximo inicio los prepara de nuevo." : "Deleted. The next start prepares them again.")
+                  : (es ? "No se pudieron borrar" : "Could not delete them");
+      toast_until_ = NowMs() + 4000;
+      return;
+    }
 #endif
     pause::RunBriefly();
 #if !defined(__ANDROID__)
@@ -832,7 +982,13 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 
   void ReadMenuInput(int64_t now) {
-    for (const auto command : reader_.Update(pad_, now)) Dispatch(command);
+    for (const auto command : reader_.Update(pad_, now)) {
+#if defined(__ANDROID__)
+      // Changes apply at once on a phone, so Y closes the menu instead of applying them.
+      if (command == Command::kSave) { CloseAsking(); continue; }
+#endif
+      Dispatch(command);
+    }
     // The SDK sends LeftCtrl/RightCtrl but never ImGuiMod_Ctrl, so io.KeyCtrl stays false.
     const bool ctrl = ImGui::IsKeyDown(ImGuiKey_LeftCtrl) || ImGui::IsKeyDown(ImGuiKey_RightCtrl) ||
                       ImGui::GetIO().KeyCtrl;
@@ -869,7 +1025,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     ImGui::SetNextWindowSize({1,1});
     ImGui::Begin("##pc-options",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoBackground|
         ImGuiWindowFlags_NoInputs|ImGuiWindowFlags_NoSavedSettings);
-    constexpr std::array<const char*,3> popups{"##unsaved-options","##quit-options","##options-editor"};
+    constexpr std::array<const char*,5> popups{"##unsaved-options","##quit-options","##options-editor","##reset-options","##delete-shaders"};
     for (const auto* popup : popups) {
       if (!ImGui::IsPopupOpen(popup)) continue;
       if (!ImGui::BeginPopupModal(popup,nullptr,ImGuiWindowFlags_NoDecoration)) continue;
@@ -884,10 +1040,12 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   // three. Sizes are in ImGui's units, about 390 high here; 44 is a comfortable touch target.
   void DrawMenu(ImGuiIO& io) {
     const float menu_scale = MenuScale();
-    const float popup_h = io.DisplaySize.y * menu_scale;
+    // The columns shrink with the screen's width, so the text has to as well. Full size from 19:9 on.
+    const float shape = io.DisplaySize.x / io.DisplaySize.y;
+    const float popup_h = io.DisplaySize.y * menu_scale * std::min(1.f, shape / 1.75f);
     const float popup_width = std::min(.90f * io.DisplaySize.x, 1.75f * popup_h);
     // Text and rows are sized from h_: larger than on a PC, where the menu is seen from further away.
-    h_ = popup_h * 1.35f;
+    h_ = io.DisplaySize.y * menu_scale * 1.35f * std::min(1.f, shape / 2.1f);
     ImGui::SetNextWindowPos({0, 0});
     ImGui::SetNextWindowSize(io.DisplaySize);
     if (focus_) { ImGui::SetNextWindowFocus(); focus_ = false; }
@@ -900,17 +1058,25 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       ImGui::End();
       return;
     }
+    if (journal_view_ != JournalView::kNone) {
+      DrawJournalView(io, true);
+      ImGui::End();
+      return;
+    }
     auto* draw = ImGui::GetWindowDrawList();
     // Black, not dark grey: some phones jump between 60 and 120 Hz with every press whatever the app asks for,
     // and an OLED screen shows dark grey a little lighter at one of the two. Black pixels are off at both.
-    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(0, 0, 0, 255));
+    CoverScreen(draw, IM_COL32(0, 0, 0, 255));
     // Room for a camera hole on either short side.
     const float edge = std::max(24.f, .045f * io.DisplaySize.x);
     const float side = std::max(150.f, .2f * io.DisplaySize.x) * std::max(1.f, menu_scale);
     DrawPhoneTabs({edge, 10.f}, {side, io.DisplaySize.y - 20.f});
     left_ = edge + side + 18.f;
-    width_ = io.DisplaySize.x - edge - left_;
-    const float footer = 46.f;
+    const float close = 44.f * Larger();
+    const float right = std::max(edge, close + 6.f);
+    width_ = io.DisplaySize.x - right - left_;
+    DrawCloseButton({io.DisplaySize.x - (right + close) * .5f, 6.f}, close);
+    const float footer = 46.f * Larger();
     const float help = .05f * h_ + 20.f;
     float top = 10.f;
     top += DrawPhoneHeading(top);
@@ -918,14 +1084,36 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     DrawRowList(top, footer_y - help - 8.f);
     DrawPhoneHelp({left_, footer_y - help - 2.f}, {width_, help});
     DrawPhoneFooter(footer_y, footer);
-    h_ = popup_h;
+    h_ = popup_h * 1.25f;
     width_ = popup_width;
     left_ = (io.DisplaySize.x - width_) * .5f;
     if (state_.prompt == Prompt::kUnsaved || ImGui::IsPopupOpen("##unsaved-options")) DrawUnsaved();
     if (state_.prompt == Prompt::kQuit || ImGui::IsPopupOpen("##quit-options")) DrawQuit();
     if (state_.prompt == Prompt::kRestart || ImGui::IsPopupOpen("##restart-options")) DrawRestartPrompt();
+    if (state_.prompt == Prompt::kReset || ImGui::IsPopupOpen("##reset-options")) DrawResetPrompt();
+    if (state_.prompt == Prompt::kDeleteShaders || ImGui::IsPopupOpen("##delete-shaders")) DrawDeleteShadersPrompt();
     DrawEditor();
     ImGui::End();
+  }
+
+  // In the margin beside the rows, so it costs them no height. Unlike Apply it asks what to do with changes.
+  void DrawCloseButton(ImVec2 pos, float size) {
+    const bool clicked = Hit("##close-menu", pos, {size, size});
+    const bool held = ImGui::IsItemActive();
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 centre{pos.x + size * .5f, pos.y + size * .5f};
+    const float arm = size * .19f, thick = size * .062f;
+    const ImU32 color = held ? IM_COL32(236, 84, 76, 255) : kWhite;
+    draw->AddLine({centre.x - arm, centre.y - arm}, {centre.x + arm, centre.y + arm}, color, thick);
+    draw->AddLine({centre.x - arm, centre.y + arm}, {centre.x + arm, centre.y - arm}, color, thick);
+    if (clicked) CloseAsking();
+  }
+
+  void CloseAsking() {
+    if (!open_ || layout_editor_ || ModalActive()) return;
+    if (state_.touched.empty()) { LeaveMenu(); return; }
+    state_.prompt = Prompt::kUnsaved;
+    state_.prompt_choice = 0;
   }
 
   void BeginLayoutEdit() {
@@ -957,6 +1145,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (id >= touch::ControlId::kDpadUp && id <= touch::ControlId::kDpadRight)
       name = spanish ? "Cruceta" : "D-pad";
     if (id == touch::ControlId::kSettings) name = spanish ? "Ajustes" : "Settings gear";
+    if (id == touch::ControlId::kMove) name = spanish ? "Mover" : "Move";
     if (id == touch::ControlId::kAimFire) name = spanish ? "Apuntar y disparar" : "Aim and shoot";
     const auto& placement = layout_editor_->layout()[static_cast<size_t>(id)];
     name += "   " + std::to_string(std::lround(placement.scale * 100.f)) + "%";
@@ -967,11 +1156,11 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   // The game's picture stays visible behind the buttons, so they are placed where they will be used.
   void DrawLayoutEditor(const ImGuiIO& io) {
     auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(8, 8, 8, 150));
+    CoverScreen(draw, IM_COL32(8, 8, 8, 150));
     for (const auto& view : layout_editor_->Controls()) {
       const bool shown = layout_editor_->layout()[static_cast<size_t>(view.id)].visible;
       DrawTouchButton(draw, view, 1.f, shown ? 1.f : .25f);
-      if (view.pressed) draw->AddCircle({view.x, view.y}, view.radius + 3.f, kRed, 0, 2.5f);
+      if (view.pressed) DrawTouchSelection(draw, view, kRed);
     }
     const bool spanish = context_.ctx.lang == Lang::kEs;
     constexpr float kPad = 10.f, kGap = 8.f, kBar = 34.f, kButton = 44.f;
@@ -1049,15 +1238,24 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   ImVec2 layout_grab_{0.f, 0.f};
   bool layout_panel_moving_ = false;
 
+  // Tablets and folding phones have room, and their text is larger: rows, switches and sliders grow with it. 1 on a phone.
+  float Larger() const { return std::clamp(h_ / 530.f, 1.f, 2.f); }
+  float CapFont() const { return .0225f * h_; }
+  float CapHeight() const { return CapFont() + .012f * h_; }
+  float CapWidth(std::string_view key) const { return TextWidth(key, CapFont()) + .016f * h_; }
+  float PhoneRowHeight() const { return std::max(44.f * Larger(), .066f * h_); }
+
   void DrawPhoneTabs(ImVec2 pos, ImVec2 size) {
     const auto tabs = VisibleTabs(Catalog(), values_, context_.ctx);
     auto* draw = ImGui::GetWindowDrawList();
-    const float title = .032f * h_;
-    DrawText({pos.x + 10.f, pos.y + 4.f}, T(TextId::kTitle), title, kWhite, true);
-    const float quit = 42.f;
+    const float title = .036f * h_;
+    DrawTypewriter(draw, T(TextId::kTitle), title, pos.x + 4.f, size.x - 8.f, pos.y + 4.f + title * .5f, kWhite, false);
+    gears_style::FadedBox(draw, {pos.x, pos.y + title + 10.f}, {pos.x + size.x, pos.y + title + 11.f}, kLine, 8.f,
+                          size.x * .6f);
+    const float quit = 42.f * Larger();
     float y = pos.y + title + 16.f;
     const float available = pos.y + size.y - quit - 6.f - y;
-    const float height = std::clamp(available / float(std::max<size_t>(1, tabs.size())), 32.f, 46.f);
+    const float height = std::clamp(available / float(std::max<size_t>(1, tabs.size())), 32.f, 46.f * Larger());
     const float font = .03f * h_;
     for (size_t i = 0; i < tabs.size(); ++i) {
       const bool selected = state_.tab == static_cast<int>(i);
@@ -1068,8 +1266,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       }
       ImGui::PopID();
       if (selected) {
-        draw->AddRectFilled({pos.x, y}, {pos.x + size.x, y + height - 2.f}, IM_COL32(179, 25, 27, 90), 4.f);
-        draw->AddRectFilled({pos.x, y}, {pos.x + 4.f, y + height - 2.f}, kRed, 2.f);
+        gears_style::Band(draw, {pos.x, y + 1.f}, {pos.x + size.x, y + height - 3.f}, 10.f, size.x * .5f);
       }
       DrawText({pos.x + 14.f, y + (height - 2.f - font) * .5f}, TabName(tabs[i], context_.ctx.lang), font,
                selected ? kWhite : kGray, selected);
@@ -1079,18 +1276,20 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
         const int index = static_cast<int>(i);
         const char* key = index == (state_.tab + count - 1) % count ? "LB"
                           : index == (state_.tab + 1) % count      ? "RB" : nullptr;
-        if (key) DrawCap({pos.x + size.x - 34.f, y + (height - 20.f) * .5f}, key, 12.f);
+        if (key) DrawCap({pos.x + size.x - CapWidth(key) - 8.f, y + (height - 2.f - CapHeight()) * .5f}, key, CapFont());
       }
       y += height;
     }
     const ImVec2 quit_pos{pos.x, pos.y + size.y - quit};
     if (Hit("##quit-header", quit_pos, {size.x, quit}) && !ModalActive()) Dispatch(Command::kQuit);
-    draw->AddRect(quit_pos, {quit_pos.x + size.x, quit_pos.y + quit}, IM_COL32(224, 80, 80, 150), 4.f, 0, 1.f);
-    DrawText({quit_pos.x + 14.f, quit_pos.y + (quit - font) * .5f}, T(TextId::kHintQuit), font,
-             IM_COL32(224, 80, 80, 255), true);
+    gears_style::Lines(draw, quit_pos, {quit_pos.x + size.x, quit_pos.y + quit}, IM_COL32(200, 40, 36, 220), 10.f,
+                       size.x * .5f);
+    const float cap = device_ == Device::kPad ? CapWidth("Select") + 14.f : 0.f;
+    DrawTypewriter(draw, T(TextId::kHintQuit), font, quit_pos.x + 14.f, size.x - 24.f - cap, quit_pos.y + quit * .5f,
+                   IM_COL32(236, 84, 76, 255), false);
     if (device_ == Device::kPad) {
-      DrawCap({quit_pos.x + size.x - TextWidth("Select", 12.f) - .016f * h_ - 10.f,
-               quit_pos.y + (quit - 20.f) * .5f}, "Select", 12.f);
+      DrawCap({quit_pos.x + size.x - CapWidth("Select") - 10.f, quit_pos.y + (quit - CapHeight()) * .5f}, "Select",
+              CapFont());
       const float progress = reader_.QuitHoldProgress(NowMs());
       if (progress > 0.f)
         draw->AddRectFilled({quit_pos.x, quit_pos.y + quit - 3.f},
@@ -1118,7 +1317,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   }
 
   void DrawPhoneHelp(ImVec2 pos, ImVec2 size) {
-    ImGui::GetWindowDrawList()->AddRect(pos, {pos.x + size.x, pos.y + size.y}, IM_COL32(255, 255, 255, 60), 4.f);
+    gears_style::FadedBox(ImGui::GetWindowDrawList(), pos, {pos.x + size.x, pos.y + 1.f}, kLine, 8.f, size.x * .5f);
     PushFont(.024f * h_);
     ImGui::SetCursorScreenPos({pos.x + 10.f, pos.y + 6.f});
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(200, 200, 200, 255));
@@ -1135,18 +1334,34 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   void DrawPhoneFooter(float y, float height) {
     const bool sub_page = state_.page != Page::kMain;
     const std::string done = sub_page ? std::string(T(TextId::kHintBack))
-                                      : context_.ctx.lang == Lang::kEs ? "Listo" : "Done";
+                                      : context_.ctx.lang == Lang::kEs ? "Aplicar" : "Apply";
     if (device_ == Device::kPad) {
-      constexpr std::array<const char*, 3> keys{"A", "X", "B"};
-      constexpr std::array<Command, 3> commands{Command::kAccept, Command::kResetRow, Command::kBack};
-      constexpr std::array<ImU32, 3> colors{kGreen, IM_COL32(74, 144, 226, 255), IM_COL32(224, 80, 80, 255)};
-      const std::array<std::string_view, 3> labels{T(TextId::kHintChange), T(TextId::kHintDefault), done};
+      constexpr std::array<const char*, 4> keys{"A", "X", "B", "Y"};
+      constexpr std::array<Command, 4> commands{Command::kAccept, Command::kResetRow, Command::kBack, Command::kSave};
+      constexpr std::array<ImU32, 4> colors{kGreen, IM_COL32(74, 144, 226, 255), IM_COL32(224, 80, 80, 255),
+                                            IM_COL32(236, 178, 24, 255)};
+      const std::string_view close = context_.ctx.lang == Lang::kEs ? "Cerrar" : "Close";
+      const std::array<std::string_view, 4> labels{T(TextId::kHintChange), T(TextId::kHintDefault), done, close};
+      // As wide as their words, with the same room between them, in the middle under the rows.
+      std::array<float, 4> wide{};
+      float words = 0.f;
+      PushFont(.023f * h_);
       for (size_t i = 0; i < keys.size(); ++i) {
-        const ImVec2 pos{left_ + width_ / 3.f * float(i), y};
+        wide[i] = .042f * h_ + ImGui::CalcTextSize(labels[i].data(), labels[i].data() + labels[i].size()).x;
+        words += wide[i];
+      }
+      ImGui::PopFont();
+      const float gap = std::clamp((width_ - words) / float(keys.size()), 8.f, .07f * h_);
+      float x = left_ + (width_ - words - gap * float(keys.size() - 1)) * .5f;
+      for (size_t i = 0; i < keys.size(); ++i) {
         ImGui::PushID(static_cast<int>(i));
-        DrawPadHint({pos.x, pos.y + 8.f}, keys[i], labels[i], colors[i]);
-        if (Hit("##footer", pos, {width_ / 3.f, height}) && !ModalActive()) Dispatch(commands[i]);
+        DrawPadHint({x, y + 8.f}, keys[i], labels[i], colors[i]);
+        if (Hit("##footer", {x - gap * .5f, y}, {wide[i] + gap, height}) && !ModalActive()) {
+          if (commands[i] == Command::kSave) CloseAsking();
+          else Dispatch(commands[i]);
+        }
         ImGui::PopID();
+        x += wide[i] + gap;
       }
       return;
     }
@@ -1166,7 +1381,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const auto& setting = *row.setting;
     if (setting.kind != Kind::kToggle && setting.kind != Kind::kNumber) return false;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const float height = std::max(44.f, .066f * h_);
+    const float height = PhoneRowHeight();
     const float width = ImGui::GetContentRegionAvail().x;
     const float font = .029f * h_;
     const bool blocked = ModalActive() || row.disabled;
@@ -1180,14 +1395,18 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const float mark_x = label_x + TextWidth(label, font);
     if (row.changed) draw->AddCircleFilled({mark_x + 7.f, pos.y + height * .32f}, 2.5f, kAmber);
     if (row.restart_pending) DrawRestartIcon({mark_x + 20.f, pos.y + height * .5f});
+    const float k = Larger();
     const float right = pos.x + width - 18.f;
     const float middle = pos.y + height * .5f;
     if (setting.kind == Kind::kToggle) {
       const bool on = values_.Get(setting.id) == "true";
-      constexpr float kPillWidth = 46.f, kRadius = 12.f;
-      draw->AddRectFilled({right - kPillWidth, middle - kRadius}, {right, middle + kRadius},
-                          on ? kRed : IM_COL32(90, 90, 90, 255), kRadius);
-      draw->AddCircleFilled({on ? right - kRadius : right - kPillWidth + kRadius, middle}, kRadius - 3.f, kWhite);
+      const float plate = 50.f * k, half = 11.f * k, wide = 20.f * k;
+      const ImVec2 min{right - plate, middle - half}, max{right, middle + half};
+      if (on) gears_style::Band(draw, min, max, 0.f, 0.f, row.disabled ? .5f : 1.f);
+      draw->AddRect(min, max, on ? kLine : IM_COL32(130, 126, 120, 200));
+      const float block = on ? max.x - wide - 3.f : min.x + 3.f;
+      draw->AddRectFilled({block, min.y + 3.f}, {block + wide, max.y - 3.f},
+                          on && !row.disabled ? kWhite : IM_COL32(128, 124, 118, 255));
       if (Hit("##row", pos, {width, height}) && !blocked)
         ApplyOutcome(Click(state_, index, Catalog(), values_, context_.ctx));
     } else {
@@ -1205,7 +1424,8 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
                   bool blocked) {
     const auto& setting = *row.setting;
     const float track_left = pos.x + size.x * .5f;
-    const float track_right = right - 66.f;
+    const float k = Larger();
+    const float track_right = right - 66.f * k;
     const float track = std::max(1.f, track_right - track_left);
     const float middle = pos.y + size.y * .5f;
     if (Hit("##row", pos, {track_left - 12.f - pos.x, size.y}) && !blocked)
@@ -1226,9 +1446,17 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const float filled = end == text.c_str() || span <= 0
         ? 0.f : static_cast<float>(std::clamp((number - setting.min) / span, 0., 1.));
     auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled({track_left, middle - 2.f}, {track_right, middle + 2.f}, IM_COL32(255, 255, 255, 50), 2.f);
-    draw->AddRectFilled({track_left, middle - 2.f}, {track_left + track * filled, middle + 2.f}, kRed, 2.f);
-    draw->AddCircleFilled({track_left + track * filled, middle}, 9.f, row.disabled ? kGray : kWhite);
+    // The bar of the "preparing shaders" screen; its cog is the handle and rolls along.
+    const float knob = track_left + track * filled;
+    draw->AddRectFilled({track_left, middle - 6.f * k}, {track_right, middle + 6.f * k}, IM_COL32(0, 0, 0, 255));
+    draw->AddRectFilled({track_left, middle - 4.f * k}, {track_right, middle + 4.f * k}, IM_COL32(58, 5, 6, 255));
+    draw->AddRectFilled({track_left, middle - 4.f * k}, {knob, middle + 4.f * k}, IM_COL32(158, 14, 14, 255));
+    draw->AddRectFilled({track_left, middle - 4.f * k}, {knob, middle - 1.f * k}, IM_COL32(196, 34, 28, 120));
+    draw->AddRectFilled({track_left, middle - 6.f * k}, {track_right, middle - 6.f * k + 1.f}, kLine);
+    draw->AddRectFilled({track_left, middle + 6.f * k - 1.f}, {track_right, middle + 6.f * k}, kLine);
+    const float cog = 12.f * k;
+    draw->AddCircleFilled({knob, middle}, cog * .8f, IM_COL32(0, 0, 0, 255));
+    gears_style::Cog(draw, {knob, middle}, cog, track * filled / cog);
     const auto value = FormatValue(setting, text, context_.ctx);
     DrawText({right - TextWidth(value, font), middle - font * .5f}, value, font, color);
   }
@@ -1244,8 +1472,13 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground;
     ImGui::Begin("##pc-options", nullptr, flags);
+    if (journal_view_ != JournalView::kNone) {
+      DrawJournalView(io, false);
+      ImGui::End();
+      return;
+    }
     auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(0, 0, 0, 230));
+    CoverScreen(draw, IM_COL32(0, 0, 0, 230));
     const ImVec2 panel_min{left_-.02f*h_,.03f*h_};
     const ImVec2 panel_max{left_+width_+.02f*h_,BottomY(.97f)};
     draw->AddRectFilled(panel_min,panel_max,IM_COL32(12,12,12,240));
@@ -1315,7 +1548,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const float width = TextWidth(key, size) + .016f*h_;
     ImGui::GetWindowDrawList()->AddRectFilled(pos, {pos.x+width,pos.y+size+.012f*h_},
         IM_COL32(255,255,255,24), .004f*h_);
-    DrawText({pos.x+.008f*h_,pos.y+.004f*h_}, key, size, kGray);
+    DrawCentred({pos.x+width*.5f,pos.y+(size+.012f*h_)*.5f}, key, size, kGray);
   }
 
   void DrawTabs() {
@@ -1378,6 +1611,19 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
       touch_scrolling_ = sliding_ = false;
     const auto rows = Rows(state_,Catalog(),values_,context_.ctx);
     for (size_t index=0;index<rows.size();++index) DrawRow(rows[index],static_cast<int>(index));
+    if (state_.page == Page::kMain && CurrentTabIsJournal()) {
+      DrawInlineJournalStats();
+      if (journal_tab_scroll_delta_ != 0.f) {
+        const float next_y = std::clamp(ImGui::GetScrollY() + journal_tab_scroll_delta_, 0.f,
+                                        ImGui::GetScrollMaxY());
+        ImGui::SetScrollY(next_y);
+        journal_tab_scroll_delta_ = 0.f;
+      }
+      journal_tab_scroll_y_ = ImGui::GetScrollY();
+    } else {
+      journal_tab_scroll_y_ = 0.f;
+      journal_tab_scroll_delta_ = 0.f;
+    }
     const ImGuiIO& io = ImGui::GetIO();
     if (FingerPointer(io) && !sliding_ &&
         ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
@@ -1418,7 +1664,11 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (DrawPhoneRow(row,index)) return;
 #endif
     const ImVec2 pos = ImGui::GetCursorScreenPos();
+#if defined(__ANDROID__)
+    const float row_height = PhoneRowHeight();
+#else
     const float row_height = std::max(44.f,.066f*h_);
+#endif
     const float row_width = ImGui::GetContentRegionAvail().x;
     ImGui::PushID(index);
     const float arrow_width = std::max(44.f,.04f*h_);
@@ -1427,7 +1677,14 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const float font = .029f*h_;
     const auto label = Label(*row.setting,context_.ctx.lang);
     const float label_x = pos.x+.022f*h_;
+#if defined(__ANDROID__)
+    const bool badge = row.selected && row.setting->kind != Kind::kAction && row.setting->kind != Kind::kInfo;
+    const float label_y = pos.y+(row_height-font-(badge ? .022f*h_ : 0.f))*.5f;
+    const float badge_y = label_y+font+.003f*h_;
+#else
     const float label_y = pos.y+(row.selected ? .004f*h_ : (row_height-font)*.5f);
+    const float badge_y = pos.y+.038f*h_;
+#endif
     const float gap = .02f*h_;
     const float right = pos.x+row_width-arrow_width;
     const float value_start = label_x+row_width*.4f+gap+arrow_width;
@@ -1452,7 +1709,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     if (row.restart_pending) DrawRestartIcon({label_x+std::min(label_max,TextWidth(label,font))+.028f*h_,label_y+.014f*h_});
     if ((row.setting->kind == Kind::kAction && !row.disabled) || row.setting->kind == Kind::kText)
       DrawTriangle({pos.x+row_width-arrow_width*.5f,pos.y+row_height*.5f},true,color);
-    if (row.selected) DrawApplyBadge(*row.setting,{label_x,pos.y+.038f*h_});
+    if (row.selected) DrawApplyBadge(*row.setting,{label_x,badge_y});
     if (row.setting->kind == Kind::kNumber) DrawProgress(row,{value_x,pos.y+row_height-.008f*h_},value_width);
     const bool blocked = state_.prompt != Prompt::kNone || !popup_id_.empty();
     if (row.can_decrease) DrawStep(row,index,-1,{arrow_left,pos.y},row_height,blocked);
@@ -1470,17 +1727,29 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const auto width = ImGui::GetContentRegionAvail().x;
     const float height = std::max(38.f, .05f * h_);
     const float inset = .022f * h_;
+#if defined(__ANDROID__)
+    auto* draw = ImGui::GetWindowDrawList();
+    DrawTypewriter(draw, Label(setting, context_.ctx.lang), .028f * h_, pos.x + inset, width - 2 * inset,
+                   pos.y + height * .5f, IM_COL32_WHITE, false);
+    gears_style::FadedBox(draw, {pos.x + inset, pos.y + height - 2}, {pos.x + width - inset, pos.y + height - 1}, kLine,
+                          0.f, width * .6f);
+#else
     DrawText({pos.x + inset, pos.y + .012f * h_}, Label(setting, context_.ctx.lang),
              .026f * h_, IM_COL32_WHITE);
     ImGui::GetWindowDrawList()->AddLine({pos.x + inset, pos.y + height - 2},
         {pos.x + width - inset, pos.y + height - 2}, kGray);
+#endif
     ImGui::Dummy({width, height});
   }
 
   void DrawSelection(ImVec2 pos, ImVec2 size) {
     auto* draw = ImGui::GetWindowDrawList();
+#if defined(__ANDROID__)
+    gears_style::Band(draw, {pos.x, pos.y + 1.f}, {pos.x + size.x, pos.y + size.y - 1.f}, 10.f, size.x * .45f);
+#else
     draw->AddRectFilled(pos,{pos.x+size.x,pos.y+size.y},IM_COL32(179,25,27,77));
     draw->AddRectFilled(pos,{pos.x+.006f*h_,pos.y+size.y},kRed);
+#endif
   }
 
   void DrawApplyBadge(const Setting& row, ImVec2 pos) {
@@ -1617,9 +1886,9 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   void DrawPadHint(ImVec2 pos, const char* key, std::string_view text, ImU32 color) {
     const float radius = .016f*h_;
     const ImVec2 center{pos.x+radius,pos.y+radius};
-    ImGui::GetWindowDrawList()->AddCircleFilled(center,radius,color);
-    DrawText({center.x-TextWidth(key,.022f*h_,true)*.5f,center.y-.011f*h_},key,.022f*h_,IM_COL32(15,15,15,255),true);
-    DrawText({pos.x+radius*2+.01f*h_,pos.y+.004f*h_},text,.023f*h_,kGray);
+    ImGui::GetWindowDrawList()->AddCircleFilled(center,radius,color,48);
+    DrawCentred(center,key,.022f*h_,IM_COL32(15,15,15,255),true);
+    DrawText({pos.x+radius*2+.01f*h_,pos.y+.0055f*h_},text,.023f*h_,kGray);
   }
 
   bool BeginPanel(const char* id, float width, float height) {
@@ -1627,7 +1896,7 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     ImGui::SetNextWindowPos({display.x*.5f,display.y*.5f},ImGuiCond_Always,{.5f,.5f});
     ImGui::SetNextWindowSize({width,std::min(height,display.y*.94f)});
 #if defined(__ANDROID__)
-    ImGui::PushStyleColor(ImGuiCol_WindowBg,IM_COL32(0,0,0,255));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg,IM_COL32(0,0,0,255));  // a modal window takes this one
     ImGui::PushStyleColor(ImGuiCol_Border,ImVec4(1.f,1.f,1.f,.35f));
 #else
     ImGui::PushStyleColor(ImGuiCol_WindowBg,IM_COL32(20,20,20,247));
@@ -1638,7 +1907,12 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
     const bool visible = ImGui::BeginPopupModal(id,nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoSavedSettings);
     if (visible) {
       const auto pos = ImGui::GetWindowPos();
+#if defined(__ANDROID__)
+      gears_style::FadedBox(ImGui::GetWindowDrawList(), pos, {pos.x + width, pos.y + .006f * h_},
+                            IM_COL32(196, 34, 28, 255), width * .4f, width * .4f);
+#else
       ImGui::GetWindowDrawList()->AddRectFilled(pos,{pos.x+width,pos.y+.005f*h_},kRed);
+#endif
       PushFont(.026f*h_);
     }
     return visible;
@@ -1742,6 +2016,43 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
         if (clicked) { state_.prompt_choice=i; Dispatch(Command::kAccept); }
       }
       if (state_.prompt != Prompt::kQuit || !open_) ImGui::CloseCurrentPopup();
+    }
+    EndPanel(visible);
+  }
+
+  void DrawResetPrompt() {
+    DrawConfirm("##reset-options",Prompt::kReset,TextId::kResetTitle,TextId::kResetNote,TextId::kResetConfirm);
+  }
+  void DrawDeleteShadersPrompt() {
+    DrawConfirm("##delete-shaders",Prompt::kDeleteShaders,TextId::kDeleteShadersTitle,TextId::kDeleteShadersNote,
+                TextId::kDeleteShadersConfirm);
+  }
+
+  void DrawConfirm(const char* id, Prompt prompt, TextId title, TextId note, TextId confirm) {
+    const float width = std::min(width_,1.05f*h_);
+    const float gap = ImGui::GetStyle().ItemSpacing.y;
+    const float height = .044f*h_+PanelTextHeight(T(title),width)+gap+
+        PanelTextHeight(T(note),width)+gap*2+std::max(44.f,.06f*h_);
+    const bool visible = BeginPanel(id,width,height);
+    if (visible) {
+      if (state_.prompt != prompt) {
+        ImGui::CloseCurrentPopup();
+        EndPanel(visible);
+        return;
+      }
+      for (const auto text : {T(title), T(note)})
+        ImGui::TextWrapped("%.*s",static_cast<int>(text.size()),text.data());
+      ImGui::Spacing();
+      const std::array<TextId,2> labels{confirm,TextId::kQuitCancel};
+      for (int i=0;i<2;++i) {
+        if (i) ImGui::SameLine();
+        ImGui::PushID(i);
+        const bool clicked = DrawButton(std::string(T(labels[i])).c_str(),
+            {ImGui::GetWindowWidth()/2-.025f*h_,std::max(44.f,.06f*h_)},state_.prompt_choice == i);
+        ImGui::PopID();
+        if (clicked) { state_.prompt_choice=i; Dispatch(Command::kAccept); }
+      }
+      if (state_.prompt != prompt || !open_) ImGui::CloseCurrentPopup();
     }
     EndPanel(visible);
   }
@@ -2149,6 +2460,442 @@ class OptionsOverlay final : public rex::ui::ImGuiDialog {
   float h_ = 1080;
   float width_ = 0;
   float left_ = 0;
+  struct JournalAchievement {
+    rex::system::AchievementInfo info;
+    std::string description;
+    bool unlocked = false;
+  };
+
+  enum class JournalView : uint8_t { kNone, kAchievements, kCollectibles };
+
+  bool CurrentTabIsJournal() const {
+    const auto tabs = VisibleTabs(Catalog(), values_, context_.ctx);
+    return state_.tab >= 0 && state_.tab < static_cast<int>(tabs.size()) && tabs[state_.tab] == Tab::kJournal;
+  }
+
+  void DrawInlineJournalStats() {
+    if (journal_stats_.empty()) return;
+    const bool es = context_.ctx.lang == Lang::kEs;
+    auto* draw = ImGui::GetWindowDrawList();
+    const float w = ImGui::GetContentRegionAvail().x;
+    const float hdr_font = .022f * h_;
+    const float row_font = .025f * h_;
+    const float row_h = std::max(34.f, .048f * h_);
+
+    ImGui::Dummy({w, 12.f});
+    const ImVec2 hp = ImGui::GetCursorScreenPos();
+    const char* hdr = es ? "ESTADÍSTICAS DEL JUEGO" : "GAME STATISTICS";
+    DrawText({hp.x + .022f * h_, hp.y}, hdr, hdr_font, kAmber, true);
+    gears_style::FadedBox(draw, {hp.x, hp.y + hdr_font + 6.f}, {hp.x + w, hp.y + hdr_font + 7.f}, kLine, 8.f, w * .5f);
+    ImGui::SetCursorScreenPos({hp.x, hp.y + hdr_font + 12.f});
+    ImGui::Dummy({w, 0.f});
+
+    for (size_t i = 0; i < journal_stats_.size(); ++i) {
+      const auto& st = journal_stats_[i];
+      const ImVec2 pos = ImGui::GetCursorScreenPos();
+      if ((i & 1) == 0) {
+        draw->AddRectFilled(pos, {pos.x + w, pos.y + row_h}, IM_COL32(255, 255, 255, 10), 3.f);
+      }
+      const std::string& lbl = es ? st.label_es : st.label_en;
+      const float ty = pos.y + (row_h - row_font) * .5f;
+      DrawText({pos.x + .022f * h_, ty}, lbl, row_font, kGray);
+      const float vw = TextWidth(st.value, row_font, true);
+      DrawText({pos.x + w - vw - 16.f, ty}, st.value, row_font, kAmber, true);
+      ImGui::SetCursorScreenPos({pos.x, pos.y + row_h + 2.f});
+      ImGui::Dummy({w, 0.f});
+    }
+  }
+
+  void DrawCollectibleIcon(ImDrawList* draw, ImVec2 min, float size, std::string_view id, bool found) {
+    const ImVec2 max{min.x + size, min.y + size};
+    const ImVec2 c{min.x + size * .5f, min.y + size * .5f};
+    const ImU32 bg = found ? IM_COL32(44, 14, 14, 255) : IM_COL32(24, 24, 26, 255);
+    const ImU32 border = found ? IM_COL32(190, 52, 42, 220) : IM_COL32(70, 70, 76, 180);
+    const ImU32 fg = found ? kAmber : IM_COL32(110, 112, 118, 255);
+    const ImU32 fg2 = found ? kWhite : IM_COL32(84, 86, 92, 255);
+    draw->AddRectFilled(min, max, bg, 4.f);
+    draw->AddRect(min, max, border, 4.f, 0, 1.2f);
+
+    if (id.find("COGTag") != std::string_view::npos) {
+      // COG Tag silhouette + Gears cog emblem
+      const float rx = size * .30f, ry = size * .22f;
+      draw->AddRectFilled({c.x - rx, c.y - ry}, {c.x + rx, c.y + ry}, found ? IM_COL32(165, 165, 175, 255) : IM_COL32(75, 78, 84, 255), 4.f);
+      draw->AddCircleFilled({c.x - rx + 4.f, c.y}, 2.2f, bg);
+      gears_style::Cog(draw, {c.x + 2.f, c.y}, size * .18f, 0.f);
+    } else if (id.find("Locust") != std::string_view::npos || id.find("Kantus") != std::string_view::npos ||
+               id.find("Worm") != std::string_view::npos || id.find("Tablet") != std::string_view::npos ||
+               id.find("Finger") != std::string_view::npos || id.find("Nexis") != std::string_view::npos ||
+               id.find("Palace") != std::string_view::npos) {
+      // Locust artifact / emblem diamond
+      const float r = size * .30f;
+      draw->AddQuadFilled({c.x, c.y - r}, {c.x + r * .85f, c.y}, {c.x, c.y + r}, {c.x - r * .85f, c.y},
+                          found ? IM_COL32(158, 28, 24, 255) : IM_COL32(62, 62, 68, 255));
+      draw->AddQuad({c.x, c.y - r}, {c.x + r * .85f, c.y}, {c.x, c.y + r}, {c.x - r * .85f, c.y}, fg, 1.5f);
+      draw->AddCircleFilled(c, size * .09f, fg);
+    } else if (id.find("Journal") != std::string_view::npos || id.find("Jornal") != std::string_view::npos ||
+               id.find("Log") != std::string_view::npos || id.find("File") != std::string_view::npos) {
+      // Book / journal icon
+      const float rx = size * .24f, ry = size * .30f;
+      draw->AddRectFilled({c.x - rx, c.y - ry}, {c.x + rx, c.y + ry}, found ? IM_COL32(110, 62, 34, 255) : IM_COL32(58, 58, 64, 255), 2.f);
+      draw->AddRect({c.x - rx, c.y - ry}, {c.x + rx, c.y + ry}, fg, 2.f);
+      draw->AddLine({c.x - rx + 4.f, c.y - ry}, {c.x - rx + 4.f, c.y + ry}, fg, 1.5f);
+      draw->AddLine({c.x - rx + 8.f, c.y - 4.f}, {c.x + rx - 4.f, c.y - 4.f}, fg2, 1.4f);
+      draw->AddLine({c.x - rx + 8.f, c.y + 2.f}, {c.x + rx - 6.f, c.y + 2.f}, fg2, 1.4f);
+    } else {
+      // Newspaper / document / memo icon
+      const float rx = size * .24f, ry = size * .30f;
+      draw->AddRectFilled({c.x - rx, c.y - ry}, {c.x + rx, c.y + ry}, found ? IM_COL32(215, 206, 190, 255) : IM_COL32(72, 74, 80, 255), 2.f);
+      draw->AddRectFilled({c.x - rx + 3.f, c.y - ry + 4.f}, {c.x + rx - 3.f, c.y - ry + 9.f}, found ? kRed : IM_COL32(48, 48, 54, 255));
+      for (int ln = 0; ln < 3; ++ln) {
+        const float ly = c.y - 2.f + ln * 5.f;
+        draw->AddLine({c.x - rx + 3.f, ly}, {c.x + rx - 4.f, ly}, IM_COL32(45, 45, 50, 220), 1.4f);
+      }
+    }
+  }
+
+  void DrawAchievementIcon(ImDrawList* draw, ImVec2 min, float size, const JournalAchievement& a) {
+    const ImVec2 max{min.x + size, min.y + size};
+    const ImU32 border = a.unlocked ? kAmber : IM_COL32(70, 70, 76, 180);
+    draw->AddRectFilled(min, max, IM_COL32(24, 24, 26, 255), 4.f);
+    rex::ui::ImmediateTexture* icon = achievement_icons_ ? achievement_icons_->GetIcon(a.info) : nullptr;
+    if (icon) {
+      const ImU32 tint = a.unlocked ? IM_COL32(255, 255, 255, 255) : IM_COL32(100, 100, 100, 160);
+      draw->AddImage(reinterpret_cast<ImTextureID>(icon), {min.x + 2.f, min.y + 2.f}, {max.x - 2.f, max.y - 2.f},
+                     {0.f, 0.f}, {1.f, 1.f}, tint);
+    } else {
+      const ImVec2 c{min.x + size * .5f, min.y + size * .5f};
+      gears_style::Cog(draw, c, size * .30f, 0.f);
+    }
+    draw->AddRect(min, max, border, 4.f, 0, a.unlocked ? 1.5f : 1.0f);
+  }
+
+  void OpenAchievementsView() {
+    journal_achievements_.clear();
+    journal_earned_gs_ = 0;
+    journal_total_gs_ = 0;
+    journal_unlocked_ = 0;
+    auto* runtime = rex::Runtime::instance();
+    if (!achievement_icons_ && runtime && imgui_drawer() && imgui_drawer()->immediate_drawer()) {
+      achievement_icons_ =
+          std::make_unique<rex::ui::AchievementIconCache>(imgui_drawer()->immediate_drawer(), runtime);
+    }
+    auto* ks = runtime ? runtime->kernel_state() : nullptr;
+    if (ks) {
+      auto& mgr = ks->achievements();
+      for (const auto& a : mgr.ListAchievements()) {
+        const bool unlocked = mgr.IsUnlocked(a.id);
+        journal_total_gs_ += static_cast<int>(a.gamerscore);
+        if (unlocked) {
+          ++journal_unlocked_;
+          journal_earned_gs_ += static_cast<int>(a.gamerscore);
+        }
+        JournalAchievement item;
+        item.info = a;
+        item.description = unlocked ? a.description : a.unachieved_description;
+        if (item.description.empty()) item.description = unlocked ? a.unachieved_description : a.description;
+        item.unlocked = unlocked;
+        journal_achievements_.push_back(std::move(item));
+      }
+    }
+    journal_selected_ = 0;
+    journal_scroll_ = true;
+    journal_view_ = JournalView::kAchievements;
+  }
+
+  void OpenCollectiblesView() {
+    std::string game_dir = rex::cvar::GetFlagByName("game_data_root");
+    if (game_dir.empty()) game_dir = rex::cvar::GetFlagByName("game");
+    const bool spanish = context_.ctx.lang == Lang::kEs;
+    journal_collectibles_ =
+        collectibles::Load(std::filesystem::path(game_dir), values_.paths().user_data_root, spanish);
+    journal_found_ = 0;
+    for (const auto& c : journal_collectibles_) {
+      if (c.found) ++journal_found_;
+    }
+    journal_selected_ = 0;
+    journal_scroll_ = true;
+    journal_view_ = JournalView::kCollectibles;
+  }
+
+  int JournalCount() const {
+    if (journal_view_ == JournalView::kAchievements) return static_cast<int>(journal_achievements_.size());
+    if (journal_view_ == JournalView::kCollectibles) return static_cast<int>(journal_collectibles_.size());
+    return 0;
+  }
+
+  void HandleJournalCommand(Command command) {
+    if (command == Command::kBack) {
+      journal_view_ = JournalView::kNone;
+      return;
+    }
+    if (command == Command::kTabPrev || command == Command::kTabNext) {
+      if (journal_view_ == JournalView::kAchievements) OpenCollectiblesView();
+      else if (context_.ctx.game_running) OpenAchievementsView();
+      return;
+    }
+    const int count = JournalCount();
+    if (count <= 0) return;
+    if (command == Command::kUp) {
+      journal_selected_ = (journal_selected_ + count - 1) % count;
+      journal_scroll_ = true;
+      journal_details_reset_scroll_ = true;
+    } else if (command == Command::kDown) {
+      journal_selected_ = (journal_selected_ + 1) % count;
+      journal_scroll_ = true;
+      journal_details_reset_scroll_ = true;
+    }
+  }
+
+  void DrawJournalView(const ImGuiIO& io, bool phone) {
+    auto* draw = ImGui::GetWindowDrawList();
+    CoverScreen(draw, phone ? IM_COL32(0, 0, 0, 255) : IM_COL32(0, 0, 0, 235));
+    const bool es = context_.ctx.lang == Lang::kEs;
+    const bool is_ach = journal_view_ == JournalView::kAchievements;
+    const float edge = phone ? std::max(24.f, .045f * io.DisplaySize.x) : left_;
+    const float w = phone ? (io.DisplaySize.x - edge * 2.f) : width_;
+    const float top_y = phone ? 12.f : .04f * h_;
+    const float title_font = phone ? .034f * h_ : .042f * h_;
+    const float body_font = phone ? .024f * h_ : .025f * h_;
+    const float small_font = phone ? .020f * h_ : .020f * h_;
+    const float header_h = std::max(40.f, title_font + 14.f);
+
+    // Back button + title on the left.
+    const std::string_view title = is_ach ? (es ? "Logros" : "Achievements")
+                                          : (es ? "Coleccionables" : "Collectibles");
+    if (Hit("##journal-back", {edge, top_y}, {std::max(140.f, TextWidth(title, title_font, true) + 38.f), header_h})) {
+      journal_view_ = JournalView::kNone;
+      return;
+    }
+    DrawTriangle({edge + 12.f, top_y + header_h * .5f}, false, kWhite);
+    DrawText({edge + 28.f, top_y + (header_h - title_font) * .5f}, title, title_font, kWhite, true);
+
+    // Switch button on the right (Achievements <-> Collectibles).
+    const bool can_switch = is_ach || context_.ctx.game_running;
+    const std::string_view other_label = is_ach ? (es ? "Coleccionables" : "Collectibles")
+                                                : (es ? "Logros" : "Achievements");
+    const float switch_w = TextWidth(other_label, small_font, true) + 26.f;
+    const float switch_h = std::max(32.f, small_font + 14.f);
+    if (can_switch) {
+      const ImVec2 sp{edge + w - switch_w, top_y + (header_h - switch_h) * .5f};
+      draw->AddRectFilled(sp, {sp.x + switch_w, sp.y + switch_h}, IM_COL32(36, 36, 36, 255), 4.f);
+      draw->AddRect(sp, {sp.x + switch_w, sp.y + switch_h}, kLine, 4.f);
+      DrawText({sp.x + 13.f, sp.y + (switch_h - small_font) * .5f}, other_label, small_font, kWhite, true);
+      if (Hit("##journal-switch", sp, {switch_w, switch_h})) {
+        if (is_ach) OpenCollectiblesView();
+        else OpenAchievementsView();
+        return;
+      }
+    }
+
+    // Progress counter next to the switch button.
+    const int count = JournalCount();
+    const int done = is_ach ? journal_unlocked_ : journal_found_;
+    std::string summary = std::to_string(done) + " / " + std::to_string(count);
+    if (is_ach) {
+      summary += "   " + std::to_string(journal_earned_gs_) + "G / " + std::to_string(journal_total_gs_) + "G";
+    }
+    const float sum_x = edge + w - (can_switch ? switch_w + 18.f : 0.f) - TextWidth(summary, body_font, true);
+    DrawText({sum_x, top_y + (header_h - body_font) * .5f}, summary, body_font, kAmber, true);
+
+    // Progress bar.
+    const float bar_y = top_y + header_h + 4.f;
+    const float bar_h = 5.f;
+    draw->AddRectFilled({edge, bar_y}, {edge + w, bar_y + bar_h}, IM_COL32(40, 40, 44, 255), 2.f);
+    if (count > 0 && done > 0) {
+      const float frac = std::clamp(float(done) / float(count), 0.f, 1.f);
+      draw->AddRectFilled({edge, bar_y}, {edge + w * frac, bar_y + bar_h}, kRed, 2.f);
+    }
+
+    // Layout: full-height card list for Achievements; card list + scrollable details panel for Collectibles.
+    const float footer_h = phone ? 42.f : .055f * h_;
+    const float footer_y = io.DisplaySize.y - footer_h - 8.f;
+    const float details_h = is_ach ? 0.f : std::clamp(io.DisplaySize.y * .28f, 92.f, 230.f);
+    const float details_y = footer_y - details_h - (is_ach ? 0.f : 6.f);
+    const float list_top = bar_y + bar_h + 10.f;
+    const float list_h = std::max(60.f, (is_ach ? footer_y : details_y) - list_top - 8.f);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, std::max(6.f, .006f * h_));
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 3.f);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, IM_COL32(150, 150, 150, 115));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, IM_COL32(190, 190, 190, 153));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, kRed);
+    ImGui::SetCursorScreenPos({edge, list_top});
+    ImGui::BeginChild("##journal-list", {w, list_h}, ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNavInputs);
+    auto* list_draw = ImGui::GetWindowDrawList();
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+      touch_scrolling_ = false;
+    const float card_h = std::max(54.f, .078f * h_);
+    const float icon_sz = card_h - 14.f;
+    const float gap = 5.f;
+    if (count == 0) {
+      const char* empty_msg = is_ach ? (es ? "No hay logros cargados." : "No achievements loaded.")
+                                     : (es ? "No se encontraron coleccionables." : "No collectibles found.");
+      DrawText({edge + 12.f, list_top + 12.f}, empty_msg, body_font, kGray);
+    }
+    for (int i = 0; i < count; ++i) {
+      const ImVec2 pos = ImGui::GetCursorScreenPos();
+      const float rw = ImGui::GetContentRegionAvail().x - 6.f;
+      const bool selected = (i == journal_selected_);
+      const bool unlocked = is_ach ? journal_achievements_[i].unlocked : journal_collectibles_[i].found;
+      ImGui::PushID(i);
+
+      // Card background + border
+      if (selected) {
+        DrawSelection(pos, {rw, card_h});
+      } else {
+        const ImU32 card_bg = unlocked ? IM_COL32(28, 18, 18, 235) : IM_COL32(18, 18, 20, 220);
+        const ImU32 card_bd = unlocked ? IM_COL32(120, 44, 38, 140) : IM_COL32(52, 52, 58, 120);
+        list_draw->AddRectFilled(pos, {pos.x + rw, pos.y + card_h}, card_bg, 5.f);
+        list_draw->AddRect(pos, {pos.x + rw, pos.y + card_h}, card_bd, 5.f);
+      }
+
+      // Left icon tile
+      const ImVec2 icon_pos{pos.x + 8.f, pos.y + (card_h - icon_sz) * .5f};
+      if (is_ach) {
+        DrawAchievementIcon(list_draw, icon_pos, icon_sz, journal_achievements_[i]);
+      } else {
+        DrawCollectibleIcon(list_draw, icon_pos, icon_sz, journal_collectibles_[i].id, unlocked);
+      }
+
+      // Right status/gamerscore pill badge
+      std::string pill;
+      if (is_ach) {
+        pill = std::to_string(journal_achievements_[i].info.gamerscore) + "G";
+      } else {
+        pill = unlocked ? (es ? "ENCONTRADO" : "FOUND") : (es ? "PENDIENTE" : "LOCKED");
+      }
+      const float pill_tw = TextWidth(pill, small_font, true);
+      const float pill_w = pill_tw + 18.f;
+      const float pill_h = small_font + 10.f;
+      const ImVec2 pill_pos{pos.x + rw - pill_w - 10.f, pos.y + (card_h - pill_h) * .5f};
+      const ImU32 pill_bg = unlocked ? IM_COL32(60, 42, 12, 220) : IM_COL32(34, 34, 38, 200);
+      const ImU32 pill_bd = unlocked ? kAmber : IM_COL32(82, 82, 88, 160);
+      const ImU32 pill_fg = unlocked ? kAmber : IM_COL32(130, 130, 138, 255);
+      list_draw->AddRectFilled(pill_pos, {pill_pos.x + pill_w, pill_pos.y + pill_h}, pill_bg, pill_h * .5f);
+      list_draw->AddRect(pill_pos, {pill_pos.x + pill_w, pill_pos.y + pill_h}, pill_bd, pill_h * .5f);
+      DrawText({pill_pos.x + 9.f, pill_pos.y + (pill_h - small_font) * .5f}, pill, small_font, pill_fg, true);
+
+      // Center two-line title + subtitle
+      const float text_x = icon_pos.x + icon_sz + 12.f;
+      const float text_max_x = pill_pos.x - 12.f;
+      const std::string& row_title = is_ach ? journal_achievements_[i].info.label : journal_collectibles_[i].name;
+      const std::string& row_sub = is_ach ? journal_achievements_[i].description : journal_collectibles_[i].chapter;
+      const ImU32 title_col = selected ? IM_COL32_WHITE : (unlocked ? kWhite : IM_COL32(158, 158, 164, 255));
+      const ImU32 sub_col = selected ? IM_COL32(220, 220, 220, 255) : IM_COL32(136, 136, 142, 255);
+      const float top_line_y = pos.y + (card_h - (body_font + small_font + 4.f)) * .5f;
+      list_draw->PushClipRect({text_x, pos.y}, {std::max(text_x, text_max_x), pos.y + card_h}, true);
+      DrawText({text_x, top_line_y}, row_title, body_font, title_col, unlocked || selected);
+      if (!row_sub.empty()) {
+        DrawText({text_x, top_line_y + body_font + 4.f}, row_sub, small_font, sub_col);
+      }
+      list_draw->PopClipRect();
+
+      if (Hit("##jrow", pos, {rw, card_h})) {
+        if (journal_selected_ != i) {
+          journal_selected_ = i;
+          journal_details_reset_scroll_ = true;
+        }
+      }
+      ImGui::SetCursorScreenPos({pos.x, pos.y + card_h + gap});
+      ImGui::Dummy({rw, 0});
+      if (selected && journal_scroll_) ImGui::SetScrollHereY(.5f);
+      ImGui::PopID();
+    }
+    if (FingerPointer(io) &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+        ImGui::IsMouseDragging(ImGuiMouseButton_Left, std::max(12.f, .02f * h_))) {
+      touch_scrolling_ = true;
+      ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor(4);
+    ImGui::PopStyleVar(2);
+    journal_scroll_ = false;
+
+    // Details panel for Collectibles only (scrollable with finger drag or gamepad right stick).
+    if (!is_ach) {
+      gears_style::FadedBox(draw, {edge, details_y}, {edge + w, details_y + 1.f}, kLine, 8.f, w * .5f);
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, std::max(6.f, .006f * h_));
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 3.f);
+      ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
+      ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, IM_COL32(150, 150, 150, 115));
+      ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, IM_COL32(190, 190, 190, 153));
+      ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, kRed);
+      ImGui::SetCursorScreenPos({edge + 10.f, details_y + 6.f});
+      ImGui::BeginChild("##journal-details", {w - 20.f, details_h - 10.f}, ImGuiChildFlags_None,
+                        ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNavInputs);
+      if (journal_details_reset_scroll_) {
+        ImGui::SetScrollY(0.f);
+        journal_details_reset_scroll_ = false;
+      }
+      if (journal_selected_ >= 0 && journal_selected_ < count) {
+        PushFont(small_font);
+        ImGui::PushTextWrapPos(0.f);
+        const auto& c = journal_collectibles_[journal_selected_];
+        ImGui::PushStyleColor(ImGuiCol_Text, c.found ? kAmber : IM_COL32(160, 160, 160, 255));
+        const char* state_txt = c.found ? (es ? "Encontrado" : "Found")
+                                        : (es ? "Aún no encontrado" : "Not found yet");
+        if (!c.chapter.empty()) {
+          ImGui::Text("%s  —  %s", state_txt, c.chapter.c_str());
+        } else {
+          ImGui::TextUnformatted(state_txt);
+        }
+        ImGui::PopStyleColor();
+        if (c.found && !c.details.empty()) {
+          ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(220, 220, 220, 255));
+          ImGui::TextUnformatted(c.details.c_str());
+          ImGui::PopStyleColor();
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+      }
+      if (std::abs(pad_.ry) > 0.2f) {
+        const float dt = std::clamp(io.DeltaTime, 0.005f, 0.1f);
+        const float next_y =
+            std::clamp(ImGui::GetScrollY() - pad_.ry * 360.f * dt, 0.f, ImGui::GetScrollMaxY());
+        ImGui::SetScrollY(next_y);
+      }
+      if (FingerPointer(io) &&
+          ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+          ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.f)) {
+        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleColor(4);
+      ImGui::PopStyleVar(2);
+    }
+
+    // Footer Back button.
+    const std::string_view back_lbl = T(TextId::kHintBack);
+    const float bw = std::max(100.f, TextWidth(back_lbl, small_font, true) + 32.f);
+    const float bh = std::max(34.f, footer_h - 6.f);
+    const ImVec2 bp{edge, footer_y + (footer_h - bh) * .5f};
+    draw->AddRectFilled(bp, {bp.x + bw, bp.y + bh}, IM_COL32(36, 36, 36, 255), 4.f);
+    draw->AddRect(bp, {bp.x + bw, bp.y + bh}, kLine, 4.f);
+    DrawText({bp.x + (bw - TextWidth(back_lbl, small_font, true)) * .5f, bp.y + (bh - small_font) * .5f},
+             back_lbl, small_font, kWhite, true);
+    if (Hit("##journal-footer-back", bp, {bw, bh})) {
+      journal_view_ = JournalView::kNone;
+    }
+  }
+
+  JournalView journal_view_ = JournalView::kNone;
+  int journal_selected_ = 0;
+  bool journal_scroll_ = false;
+  bool journal_details_reset_scroll_ = false;
+  float journal_tab_scroll_y_ = 0.f;
+  float journal_tab_scroll_delta_ = 0.f;
+  int journal_unlocked_ = 0;
+  int journal_earned_gs_ = 0;
+  int journal_total_gs_ = 0;
+  int journal_found_ = 0;
+  std::unique_ptr<rex::ui::AchievementIconCache> achievement_icons_;
+  std::vector<JournalAchievement> journal_achievements_;
+  std::vector<collectibles::Item> journal_collectibles_;
+  std::vector<collectibles::StatEntry> journal_stats_;
+
   std::string toast_;
   int64_t toast_until_ = 0;
 #if !defined(__ANDROID__)
@@ -2174,6 +2921,7 @@ void RunModal() {
   if (!context->CallInUIThread([closed] {
     bool available;
     { std::lock_guard lock(g_modal_mutex); available = g_exists && !g_shutdown && g_closed == closed; }
+    std::lock_guard menu_lock(g_menu_mutex);
     if (available && g_overlay) g_overlay->OpenMenu(OpenSource::kGameMenu);
     else NotifyClosed();
   })) return;
@@ -2264,6 +3012,8 @@ void MergeOverlayFontGlyphs(ImFontAtlas* atlas) {
                 "Traditional Chinese");
 }
 
+ImFont* OptionsFont(bool bold) { return bold ? g_bold : g_regular; }
+ImFont* TypewriterFont() { return g_typewriter; }
 void AddOptionsFonts(ImFontAtlas* atlas) {
   if (!atlas) return;
 #ifdef _WIN32
@@ -2276,8 +3026,15 @@ void AddOptionsFonts(ImFontAtlas* atlas) {
   g_bold = LoadFont(atlas,"/system/fonts/Roboto-Bold.ttf");
   if (!g_bold) g_bold = LoadFont(atlas,"/system/fonts/RobotoStatic-Bold.ttf");
   if (!g_bold) g_bold = LoadFont(atlas,"/system/fonts/NotoSans-Bold.ttf");
+  for (const char* path : {"/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf"}) {
+    static constexpr ImWchar kCapitals[]{0x0020,0x005A,0x00A1,0x00A1,0x00BF,0x00DD,0};
+    std::error_code error;
+    if (!g_typewriter && std::filesystem::exists(path,error))
+      g_typewriter = atlas->AddFontFromFileTTF(path,56.f,nullptr,kCapitals);
+  }
 #endif
   if (!g_bold) g_bold = g_regular;
+  touch_draw::g_label_font = g_bold;
 }
 
 std::unique_ptr<rex::ui::ImGuiDialog> CreateOptionsOverlay(
@@ -2289,7 +3046,14 @@ std::unique_ptr<rex::ui::ImGuiDialog> CreateOptionsOverlay(
   return overlay;
 }
 
+void SaveOpenMenuForAway() {
+  // Not longer than a few frames: this holds up Android's own thread.
+  std::unique_lock lock(g_menu_mutex, std::chrono::milliseconds(300));
+  if (lock.owns_lock() && g_overlay) g_overlay->SaveForAway();
+}
+
 void TogglePcOptions(OpenSource source) {
+  std::lock_guard menu_lock(g_menu_mutex);
   if (g_overlay) g_overlay->Toggle(source);
 }
 
@@ -2304,6 +3068,7 @@ void UpdatePcOptionsPaths(const GamePaths& paths) {
 }
 
 void ClosePcOptionsForShutdown() {
+  std::lock_guard menu_lock(g_menu_mutex);
   { std::lock_guard lock(g_modal_mutex); g_shutdown=true; g_exists=false; ++g_generation; }
   if (g_overlay) g_overlay->CloseForShutdown();
   g_overlay = nullptr;

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Santiago Quiroz Upegui and the gow2-recomp contributors
 //
 // The settings menu as a phone needs it: the shared catalog without the PC-only and duplicate rows,
-// the expert rows behind "Show advanced options", and one row each for resolution, frame rate and
-// aspect ratio. Pure data, no SDK.
+// the expert rows behind "Show advanced options", and one row each for resolution, frame rate,
+// aspect ratio and shadows. Pure data, no SDK.
 #pragma once
 
 #include <string>
@@ -27,6 +27,10 @@ std::string PhoneAspect(std::string_view widescreen, std::string_view letterbox)
 std::pair<std::string, std::string> PhoneAspectRows(std::string_view value);
 // phone_framerate is a limit, "0" = unlocked; without the unlock patch the game holds 30 itself.
 std::string PhoneFramerate(std::string_view unlocked, std::string_view cap);
+// gow2_gfx_shadows is one row for graphics_quality::kShadowSettings, the values in that order: off, low or high.
+// Other values from gow2.toml read "Custom (512, 0.5, 0)". PhoneShadowValues gives the five values, or none.
+std::string PhoneShadows(const std::vector<std::string>& values);
+std::vector<std::string> PhoneShadowValues(std::string_view level);
 // Every row id the phone list treats specially, for the test that they exist.
 std::vector<std::string_view> PhoneNamedRows();
 

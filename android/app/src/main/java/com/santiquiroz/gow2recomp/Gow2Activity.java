@@ -41,10 +41,14 @@ public class Gow2Activity extends SDLActivity
     static final String EXTRA_LAUNCH_OPTIONS = "com.santiquiroz.gow2recomp.extra.LAUNCH_OPTIONS";
     // Shows the untested-phone notice on any phone, to check it on a tested one.
     static final String EXTRA_PHONE_NOTICE = "com.santiquiroz.gow2recomp.extra.PHONE_NOTICE";
+    // The same for the notice about other game files.
+    static final String EXTRA_EDITION_NOTICE = "com.santiquiroz.gow2recomp.extra.EDITION_NOTICE";
     private static final String TAG = "Gow2Activity";
     private static final int REQUEST_GAME_FOLDER = 0x6702;
     private static final int REQUEST_GAME_ISO = 0x6703;
     private static final int REQUEST_GPU_DRIVER = 0x6704;
+    private static final String DRIVER_HELP =
+            "https://github.com/mantst/gears-of-war-2-android/blob/snapdragon-870/docs/SNAPDRAGON_870.md#gpu-driver";
 
     private final ExecutorService installExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean installCancelled = new AtomicBoolean(false);
@@ -73,11 +77,19 @@ public class Gow2Activity extends SDLActivity
         UpdateChecker.refreshIfStale(getApplicationContext(), BuildConfig.VERSION_NAME);
         UpdateInfo pendingUpdate = UpdateChecker.pendingUpdate(this, BuildConfig.VERSION_NAME);
         boolean phoneNotice = PhoneNotice.isNeeded(this) || getIntent().getBooleanExtra(EXTRA_PHONE_NOTICE, false);
-        if (pendingUpdate != null || phoneNotice) {
+        boolean editionNotice = isEditionNoticeNeeded();
+        boolean driverNotice = paths.isGameInstalled() && DriverNotice.isNeeded(this);
+        if (pendingUpdate != null || phoneNotice || editionNotice || driverNotice) {
             // SDL starts the game as soon as its surface is on screen: keep it off until the
             // dialog is answered, or the game runs behind the dialog and under the next screen.
             setContentView(new View(this));
-            Runnable launch = () -> continueLaunch(previousLaunchCrashed, true);
+            Runnable launch = () -> {
+                if (editionNotice) {
+                    showEditionNotice(() -> continueLaunch(previousLaunchCrashed, true));
+                } else {
+                    continueLaunch(previousLaunchCrashed, true);
+                }
+            };
             Runnable afterUpdate = phoneNotice ? () -> PhoneNotice.show(this, launch) : launch;
             if (pendingUpdate != null) {
                 showUpdateDialog(pendingUpdate, afterUpdate);
@@ -90,13 +102,22 @@ public class Gow2Activity extends SDLActivity
         hideSystemBars();
     }
 
+    private boolean isEditionNoticeNeeded() {
+        return paths.isGameInstalled() && (EditionNotice.isNeeded(this, paths.gameDir())
+                || getIntent().getBooleanExtra(EXTRA_EDITION_NOTICE, false));
+    }
+
+    private void showEditionNotice(Runnable playAnyway) {
+        EditionNotice.show(this, playAnyway, this::showGameSetup);
+    }
+
     private void continueLaunch(boolean previousLaunchCrashed, boolean surfaceHeldBack) {
         if (needsGameSetup()) {
             showGameSetup();
         } else if (shouldShowLaunchOptions(previousLaunchCrashed)) {
             showLaunchOptions(previousLaunchCrashed);
         } else if (surfaceHeldBack) {
-            startNativeSide();
+            startGame();
         } else {
             markNativeStarted();
         }
@@ -229,8 +250,9 @@ public class Gow2Activity extends SDLActivity
     }
 
     /**
-     * Called by the game when its frame limit changes. The screen takes the lowest refresh rate of at
-     * least 60 Hz that shows every picture equally long; 0 leaves the choice to Android.
+     * Called by the game when its frame limit changes. The screen takes the highest refresh rate of
+     * at least 60 Hz that shows every picture equally long (capped by the phone's own refresh-rate
+     * setting); 0 leaves the choice to Android.
      */
     @SuppressWarnings("unused")
     public void setPanelRate(int framesPerSecond) {
@@ -244,7 +266,7 @@ public class Gow2Activity extends SDLActivity
                         || !PanelRate.suits(mode.getRefreshRate(), framesPerSecond)) {
                     continue;
                 }
-                if (best == null || mode.getRefreshRate() < best.getRefreshRate()) {
+                if (best == null || mode.getRefreshRate() > best.getRefreshRate()) {
                     best = mode;
                 }
             }
@@ -281,7 +303,7 @@ public class Gow2Activity extends SDLActivity
     public void play(boolean safeMode) {
         // Safe mode starts with the phone's driver; the custom one stays installed.
         safeModeEnabled = safeMode;
-        startNativeSide();
+        startGame();
     }
 
     @Override
@@ -429,7 +451,7 @@ public class Gow2Activity extends SDLActivity
 
     private void showGameSetup() {
         Log.i(TAG, "default.xex not found in " + paths.gameDir() + ", showing the game setup");
-        setupScreen = new GameSetupScreen(this, paths.gameDir(), this);
+        setupScreen = new GameSetupScreen(this, SetupShaders.load(paths.dataDir()), this);
         // SDL's layout is detached, so its surface is never created and the native thread does not start.
         setContentView(setupScreen.view());
     }
@@ -516,7 +538,7 @@ public class Gow2Activity extends SDLActivity
 
     private void showProgress(long copiedBytes, long totalBytes, String relativePath) {
         if (setupScreen != null) {
-            setupScreen.showProgress(copiedBytes, totalBytes, relativePath);
+            setupScreen.showProgress(copiedBytes, totalBytes);
         }
     }
 
@@ -536,11 +558,42 @@ public class Gow2Activity extends SDLActivity
     }
 
     private void onGameReady() {
+        if (setupScreen != null) {
+            SetupShaders.save(paths.dataDir(), setupScreen.wantsAllShaders());
+        }
+        if (EditionNotice.isNeeded(this, paths.gameDir())) {
+            showEditionNotice(this::launchInstalledGame);
+            return;
+        }
+        launchInstalledGame();
+    }
+
+    private void launchInstalledGame() {
         if (shouldShowLaunchOptions(launchMarker.exists())) {
             showLaunchOptions(launchMarker.exists());
             return;
         }
-        startNativeSide();
+        startGame();
+    }
+
+    /** The last stop before the game: a phone driver known to crash it is pointed out first. */
+    private void startGame() {
+        if (!DriverNotice.isNeeded(this)) {
+            startNativeSide();
+            return;
+        }
+        DriverNotice.show(this, () -> {
+            showLaunchOptions(false);
+            chooseGpuDriver();
+        }, this::openDriverHelp, this::startNativeSide);
+    }
+
+    private void openDriverHelp() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(DRIVER_HELP)));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "no browser for the driver page", e);
+        }
     }
 
     private void showUpdateDialog(UpdateInfo pending, Runnable continueLaunch) {
@@ -561,7 +614,7 @@ public class Gow2Activity extends SDLActivity
 
     private void openUpdateUrl(String url) {
         // Only this repository's releases, whatever the API response says.
-        if (url == null || !url.startsWith("https://github.com/mantst/gears-of-war-2-android/releases/")) {
+        if (!UpdateInfo.isTrustedUrl(url)) {
             Log.w(TAG, "ignoring an update link outside the project's releases: " + url);
             return;
         }

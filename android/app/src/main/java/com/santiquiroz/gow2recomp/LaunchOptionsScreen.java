@@ -80,11 +80,13 @@ final class LaunchOptionsScreen {
                 ? R.string.launch_crash_title : R.string.launch_title), 24));
         LinearLayout row = new LinearLayout(activity);
         addChoice(row, R.string.launch_resolution, LaunchChoice.RESOLUTION, new int[]{
-                R.string.launch_540p, R.string.launch_612p, R.string.launch_720p, R.string.launch_1080p});
+                R.string.launch_540p, R.string.launch_720p, R.string.launch_1080p});
         addChoice(row, R.string.launch_framerate, LaunchChoice.FRAMERATE, new int[]{
                 R.string.launch_30, R.string.launch_45, R.string.launch_60, R.string.launch_unlocked});
         addChoice(row, R.string.launch_aspect, LaunchChoice.ASPECT, new int[]{
                 R.string.launch_fullscreen, R.string.launch_original_aspect});
+        addChoice(row, R.string.launch_shaders, LaunchChoice.SHADERS, new int[]{
+                R.string.launch_shaders_short, R.string.launch_shaders_all});
         column.addView(row);
         Button play = button(R.string.launch_play, v -> start(false));
         play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);

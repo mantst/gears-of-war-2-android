@@ -1,0 +1,880 @@
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index cc967f76..aa04ac92 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -768,12 +768,21 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+     }
+   };
+ 
+-  struct DirectResolvePushConstants {
+-    draw_util::ResolveCopyShaderConstants resolve;
+-    uint32_t source_base_tiles;
+-    uint32_t source_pitch_tiles;
+-    uint32_t dispatch_first_tile;
++  // direct_copy_vulkan.inc: a copy to the console's memory without the EDRAM buffer in between.
++  static constexpr uint32_t kDirectCopyConstantsSize = 36;
++  struct DirectCopy {
++    VulkanRenderTarget* render_target;
++    uint32_t source_x, source_y;
++    uint32_t dest_x, dest_y;
++    uint32_t width, height;
+   };
++  std::string DescribeCopy(const draw_util::ResolveInfo& resolve_info) const;
++  // Remembers which part of the destination texture is in use. Returns whether this copy covers all of it.
++  bool NoteCopiedArea(const draw_util::ResolveInfo& resolve_info);
++  VkPipeline GetDirectCopyPipeline(uint32_t source, bool source_is_uint, uint32_t dest, bool convert, bool swap,
++                                   uint32_t endian);
++  bool PrepareDirectCopy(const draw_util::ResolveInfo& resolve_info, draw_util::ResolveCopyShaderIndex copy_shader);
++  void RecordDirectCopy(VkDescriptorSet dest_descriptor_set);
+ 
+   struct DirectResolvePipelineKey {
+     DumpPipelineKey dump_pipeline_key;
+@@ -894,7 +903,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   // from the source host render target into the texture cache textures viewing the destination
+   // that were up to date before the resolve, and marks them up to date.
+   void WriteResolveToTextures(const draw_util::ResolveInfo& resolve_info,
+-                              VulkanTextureCache& texture_cache);
++                              VulkanTextureCache& texture_cache, bool covers_used_area);
+   void CountNativeResolveFallback(NativeResolveFallback reason, uint64_t count = 1) {
+     native_resolve_fallbacks_[size_t(reason)] += count;
+   }
+@@ -947,6 +956,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   std::unordered_map<DirectResolvePipelineKey, VkPipeline, DirectResolvePipelineKey::Hasher>
+       direct_resolve_pipelines_;
+ 
++  // VK_NULL_HANDLE if failed to create.
++  std::unordered_map<uint32_t, VkPipeline> direct_copy_pipelines_;
++  // Of the copy being recorded.
++  std::vector<DirectCopy> direct_copies_;
++  VkPipeline direct_copy_pipeline_ = VK_NULL_HANDLE;
++  bool direct_copy_depth_ = false;
++  bool direct_copy_dest_64bpp_ = false;
++  float direct_copy_scale_ = 1.0f;
++  uint32_t direct_copy_pitch_ = 0;
++
+   // Temporary storage for Resolve.
+   std::vector<Transfer> clear_transfers_[2];
+ 
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 56d3f445..be85deb7 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -187,6 +187,8 @@ class VulkanTextureCache final : public TextureCache {
+     // shaders (ResolveEdramInfo::fill_half_pixel_offset).
+     uint32_t fill_x = 0;
+     uint32_t fill_y = 0;
++    // Whether nothing outside the rectangle is in use, so the texture needn't have been up to date before.
++    bool covers_used_area = false;
+   };
+   // gpu_native_resolves: the current usage of the source, updated if it's transitioned.
+   struct NativeResolveSourceUsage {
+@@ -297,6 +299,7 @@ class VulkanTextureCache final : public TextureCache {
+     VkImage image() const { return image_; }
+ 
+     // Doesn't transition (the caller must insert the barrier).
++    Usage usage() const { return usage_; }
+     Usage SetUsage(Usage new_usage) {
+       Usage old_usage = usage_;
+       usage_ = new_usage;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 4237196a..deee26c5 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -589,6 +589,8 @@ struct PassTimingState {
+   uint64_t window_barriers[size_t(BarrierSource::kCount)] = {};
+   uint64_t window_dispatches[size_t(DispatchSource::kCount)] = {};
+   double window_dispatch_ns[size_t(DispatchSource::kCount)] = {};
++  // By source and detail.
++  std::map<std::pair<uint32_t, uint32_t>, std::pair<double, uint32_t>> window_details;
+   std::vector<uint64_t> results_temp;
+ };
+ 
+@@ -761,9 +763,13 @@ void PassTimingCollect(const ui::vulkan::VulkanDevice* vulkan_device,
+     }
+     const uint64_t* ts = s.results_temp.data();
+     for (const DispatchTimingRecord& dispatch : slot.dispatches) {
+-      s.window_dispatch_ns[size_t(dispatch.source)] +=
++      const double dispatch_ns =
+           double((ts[dispatch.end_query] - ts[dispatch.end_query - 1]) & s.timestamp_mask) *
+           s.timestamp_period_ns;
++      s.window_dispatch_ns[size_t(dispatch.source)] += dispatch_ns;
++      auto& detail = s.window_details[{uint32_t(dispatch.source), dispatch.detail}];
++      detail.first += dispatch_ns;
++      ++detail.second;
+     }
+     auto ticks_to_ns = [&s](uint64_t from, uint64_t to) {
+       return double((to - from) & s.timestamp_mask) * s.timestamp_period_ns;
+@@ -909,6 +915,21 @@ void PassTimingSwap() {
+         ms(DispatchSource::kRtTransfer), ms(DispatchSource::kRtClear),
+         ms(DispatchSource::kDepthStore), ms(DispatchSource::kNativeResolve),
+         ms(DispatchSource::kOther), std::max(total_ms - passes_ms - dispatches_ms, 0.0));
++    static const char* const kSourceNames[size_t(DispatchSource::kCount)] = {
++        "swap", "resolve", "texture_load", "rt_transfer", "rt_clear", "depth_store", "native_resolve", "other"};
++    std::vector<std::pair<double, std::string>> details;
++    for (const auto& [key, value] : s.window_details) {
++      if (key.second && value.first / 1e6 / frames >= 0.02) {
++        details.emplace_back(value.first / 1e6 / frames,
++                             fmt::format("{} {} x{:.2f}", kSourceNames[key.first], dispatch_details[key.second],
++                                         value.second / double(frames)));
++      }
++    }
++    std::sort(details.rbegin(), details.rend());
++    details.resize(std::min(details.size(), size_t(24)));
++    for (const auto& [detail_ms, text] : details) {
++      REXGPU_INFO("PASSTIME copy {:.3f} ms/frame {}", detail_ms, text);
++    }
+   }
+   s.window_start = now;
+   s.window_frames = 0;
+@@ -921,6 +942,7 @@ void PassTimingSwap() {
+   std::fill(std::begin(s.window_barriers), std::end(s.window_barriers), uint64_t(0));
+   std::fill(std::begin(s.window_dispatches), std::end(s.window_dispatches), uint64_t(0));
+   std::fill(std::begin(s.window_dispatch_ns), std::end(s.window_dispatch_ns), 0.0);
++  s.window_details.clear();
+ }
+ 
+ // Called by PushBufferMemoryBarrier / PushImageMemoryBarrier when a barrier is added to the
+@@ -936,6 +958,20 @@ void PassTimingBarrierPushed(BarrierSource source) {
+ 
+ }  // namespace
+ 
++bool PassTimingWanted() { return REXCVAR_GET(vulkan_android_pass_timing); }
++
++void SetDispatchDetail(std::string detail) {
++  auto it = std::find(dispatch_details.begin(), dispatch_details.end(), detail);
++  if (it == dispatch_details.end()) {
++    if (dispatch_details.size() >= kMaxDispatchDetails) {
++      current_dispatch_detail = 0;
++      return;
++    }
++    it = dispatch_details.insert(dispatch_details.end(), std::move(detail));
++  }
++  current_dispatch_detail = uint32_t(it - dispatch_details.begin());
++}
++
+ void PassTimingDispatchRecorded() {
+   const DispatchSource source = pass_timing_dispatch_source;
+   pass_timing_dispatch_source = DispatchSource::kOther;
+@@ -949,7 +985,7 @@ void PassTimingDispatchRecorded() {
+   if (s.in_pass || slot.stopped || slot.query_count + 2 > kPassTimingQueries) {
+     return;
+   }
+-  slot.dispatches.push_back({source, slot.query_count});
++  slot.dispatches.push_back({source, slot.query_count, current_dispatch_detail});
+   PassTimingWrite(*s.command_buffer, slot);
+ }
+ 
+diff --git a/src/graphics/vulkan/direct_copy_plan.h b/src/graphics/vulkan/direct_copy_plan.h
+new file mode 100644
+index 00000000..8cf60c2a
+--- /dev/null
++++ b/src/graphics/vulkan/direct_copy_plan.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace rex::graphics::vulkan {
++
++// The area a copy reads, in pixels from the first EDRAM tile it starts in, and where it goes.
++struct DirectCopyArea {
++  uint32_t left, top, width, height;
++  uint32_t dest_x, dest_y;
++};
++
++// Whole tiles owned by one render target, counted from the same first tile.
++struct DirectCopyTiles {
++  uint32_t first, width, height;
++};
++
++struct DirectCopyPart {
++  uint32_t source_x, source_y, dest_x, dest_y, width, height;
++};
++
++enum class DirectCopyPartResult { kCopy, kNothing, kUnsupported };
++
++// The part of the copy inside the tiles, and where it is in the render target. The render target and the copy have the
++// same number of tiles in a row.
++inline DirectCopyPartResult PlanDirectCopyPart(const DirectCopyArea& area, const DirectCopyTiles& tiles,
++                                               uint32_t area_base_tile, uint32_t source_base_tile, uint32_t pitch_tiles,
++                                               uint32_t tile_width, uint32_t tile_height, DirectCopyPart& part_out) {
++  if (area_base_tile + tiles.first < source_base_tile) {
++    return DirectCopyPartResult::kUnsupported;
++  }
++  const uint32_t tile_x = tiles.first % pitch_tiles, tile_y = tiles.first / pitch_tiles;
++  const uint32_t source_tile = area_base_tile + tiles.first - source_base_tile;
++  const uint32_t source_tile_x = source_tile % pitch_tiles, source_tile_y = source_tile / pitch_tiles;
++  if (tile_x + tiles.width > pitch_tiles || source_tile_x + tiles.width > pitch_tiles) {
++    return DirectCopyPartResult::kUnsupported;
++  }
++  const uint32_t x0 = std::max(area.left, tile_x * tile_width), y0 = std::max(area.top, tile_y * tile_height);
++  const uint32_t x1 = std::min(area.left + area.width, (tile_x + tiles.width) * tile_width);
++  const uint32_t y1 = std::min(area.top + area.height, (tile_y + tiles.height) * tile_height);
++  if (x0 >= x1 || y0 >= y1) {
++    return DirectCopyPartResult::kNothing;
++  }
++  part_out.source_x = source_tile_x * tile_width + (x0 - tile_x * tile_width);
++  part_out.source_y = source_tile_y * tile_height + (y0 - tile_y * tile_height);
++  part_out.dest_x = area.dest_x + (x0 - area.left);
++  part_out.dest_y = area.dest_y + (y0 - area.top);
++  part_out.width = x1 - x0;
++  part_out.height = y1 - y0;
++  return DirectCopyPartResult::kCopy;
++}
++
++}  // namespace rex::graphics::vulkan
+diff --git a/src/graphics/vulkan/direct_copy_vulkan.inc b/src/graphics/vulkan/direct_copy_vulkan.inc
+new file mode 100644
+index 00000000..5a30b077
+--- /dev/null
++++ b/src/graphics/vulkan/direct_copy_vulkan.inc
+@@ -0,0 +1,467 @@
++// Copies a render target straight to the console's memory in one step, with the same bits as writing it to the EDRAM
++// buffer first and resolving from there. Included by render_target_cache.cpp.
++namespace {
++
++constexpr int32_t kDirectCopyToMemory = 1;
++constexpr int32_t kDirectCopyFillOutdatedTextures = 2;
++
++struct DirectCopyConstants {
++  int32_t source_offset[2];
++  uint32_t dest_offset[2];
++  uint32_t size[2];
++  uint32_t dest_base;
++  uint32_t dest_pitch;
++  float scale;
++};
++
++const char kDirectCopySource[] = R"(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(std430, set = 0, binding = 0) writeonly buffer Dest { uvec4 dest[]; };
++#if SOURCE_UINT
++layout(set = 1, binding = 0) uniform utexture2D source;
++#else
++layout(set = 1, binding = 0) uniform texture2D source;
++#endif
++#if SOURCE >= 100
++layout(set = 1, binding = 1) uniform utexture2D source_stencil;
++#endif
++layout(push_constant) uniform Constants {
++  ivec2 source_offset;
++  uvec2 dest_offset;
++  uvec2 size;
++  uint dest_base;
++  uint dest_pitch;
++  float scale;
++};
++
++uint TiledOffset(uint x, uint y, uint bytes_log2) {
++  uint macro = ((x >> 5) + (y >> 5) * (dest_pitch >> 5)) << (bytes_log2 + 7u);
++  uint micro = ((x & 7u) + ((y & 0xEu) << 2)) << bytes_log2;
++  uint offset = macro + ((micro & ~0xFu) << 1) + (micro & 0xFu) + ((y & 1u) << 4);
++  return ((offset & ~0x1FFu) << 3) + ((y & 16u) << 7) + ((offset & 0x1C0u) << 2) +
++         (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6) + (offset & 0x3Fu);
++}
++
++uint Pack7e3(float value) {
++  uint f = floatBitsToUint(value > 0.0 ? min(value, 31.875) : 0.0);
++  uint small = bitfieldInsert(f, 1u, 23, 9) >> min(125u - (f >> 23), 24u);
++  uint biased = f < 0x3E800000u ? small : f - (124u << 23);
++  return bitfieldExtract(biased + 0x7FFFu + bitfieldExtract(biased, 16, 1), 16, 10);
++}
++
++float Unpack7e3(uint f) {
++  uint mantissa = f & 0x7Fu, exponent = f >> 7;
++  return exponent == 0u ? float(mantissa) * (1.0 / 512.0)
++                        : uintBitsToFloat(((exponent + 124u) << 23) | (mantissa << 16));
++}
++
++uint Pack20e4Half(float value) {
++  uint f = floatBitsToUint(value);
++  uint small = bitfieldInsert(f, 1u, 23, 9) >> min(112u - (f >> 23), 24u);
++  uint biased = f < 0x38000000u ? small : f - (111u << 23);
++#if DEPTH_ROUND
++  biased += 3u + bitfieldExtract(biased, 3, 1);
++#endif
++  return bitfieldExtract(biased, 3, 24);
++}
++
++uint SwapEndian(uint v) {
++#if ENDIAN == 1 || ENDIAN == 2
++  v = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
++#endif
++#if ENDIAN == 2 || ENDIAN == 3
++  v = (v >> 16) | (v << 16);
++#endif
++  return v;
++}
++
++// The bits of the pixel in the console's EDRAM. y only with 8 bytes per pixel.
++uvec2 LoadBits(ivec2 at) {
++#if SOURCE == 100
++  return uvec2((uint(roundEven(texelFetch(source, at, 0).r * 16777215.0)) << 8) |
++                   texelFetch(source_stencil, at, 0).r, 0u);
++#elif SOURCE == 101
++  return uvec2((Pack20e4Half(texelFetch(source, at, 0).r) << 8) | texelFetch(source_stencil, at, 0).r, 0u);
++#elif SOURCE == 0
++  uvec4 c = uvec4(texelFetch(source, at, 0) * 255.0 + 0.5);
++  return uvec2(c.r | (c.g << 8) | (c.b << 16) | (c.a << 24), 0u);
++#elif SOURCE == 3
++  vec4 c = texelFetch(source, at, 0);
++  float a = c.a > 0.0 ? min(c.a, 1.0) : 0.0;
++  return uvec2(Pack7e3(c.r) | (Pack7e3(c.g) << 10) | (Pack7e3(c.b) << 20) | (uint(a * 3.0 + 0.5) << 30), 0u);
++#elif SOURCE_UINT
++  uvec4 c = texelFetch(source, at, 0);
++  return uvec2(c.r | (c.g << 16), c.b | (c.a << 16));
++#else
++  vec4 c = texelFetch(source, at, 0);
++  return uvec2(packHalf2x16(c.rg), packHalf2x16(c.ba));
++#endif
++}
++
++vec4 Unpack(uvec2 bits) {
++#if SOURCE == 3
++  return vec4(Unpack7e3(bits.x & 0x3FFu), Unpack7e3((bits.x >> 10) & 0x3FFu), Unpack7e3((bits.x >> 20) & 0x3FFu),
++              float(bits.x >> 30) * (1.0 / 3.0));
++#else
++  return vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y));
++#endif
++}
++
++uvec2 LoadPixel(ivec2 at) {
++  uvec2 bits = LoadBits(at);
++#if CONVERT
++  vec4 color = Unpack(bits) * scale;
++#if SWAP
++  color = color.bgra;
++#endif
++#if DEST == 32
++  bits = uvec2(packHalf2x16(color.rg), packHalf2x16(color.ba));
++#elif DEST == 31
++  bits = uvec2(packHalf2x16(color.rg), 0u);
++#elif DEST == 7
++  uvec4 c = uvec4(clamp(color, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5);
++  bits = uvec2(c.r | (c.g << 10) | (c.b << 20) | (c.a << 30), 0u);
++#elif DEST == 6
++  uvec4 c = uvec4(clamp(color, 0.0, 1.0) * 255.0 + 0.5);
++  bits = uvec2(c.r | (c.g << 8) | (c.b << 16) | (c.a << 24), 0u);
++#endif
++#elif SWAP && SOURCE == 0
++  bits.x = (bits.x & 0xFF00FF00u) | ((bits.x & 0xFFu) << 16) | ((bits.x >> 16) & 0xFFu);
++#elif SWAP && SOURCE == 3
++  bits.x = (bits.x & 0xC00FFC00u) | ((bits.x & 0x3FFu) << 20) | ((bits.x >> 20) & 0x3FFu);
++#endif
++  return uvec2(SwapEndian(bits.x), SwapEndian(bits.y));
++}
++
++void main() {
++#if DEST_64BPP
++  uvec2 pixel = gl_GlobalInvocationID.xy * uvec2(2u, 1u);
++#else
++  uvec2 pixel = gl_GlobalInvocationID.xy * uvec2(4u, 1u);
++#endif
++  if (any(greaterThanEqual(pixel, size))) return;
++  ivec2 at = source_offset + ivec2(pixel);
++  uvec2 to = dest_offset + pixel;
++#if DEST_64BPP
++  dest[(dest_base + TiledOffset(to.x, to.y, 3u)) >> 4] = uvec4(LoadPixel(at), LoadPixel(at + ivec2(1, 0)));
++#else
++  dest[(dest_base + TiledOffset(to.x, to.y, 2u)) >> 4] =
++      uvec4(LoadPixel(at).x, LoadPixel(at + ivec2(1, 0)).x, LoadPixel(at + ivec2(2, 0)).x, LoadPixel(at + ivec2(3, 0)).x);
++#endif
++}
++)";
++
++const char* const kDirectCopyReasons[] = {"copied directly", "resolution scale", "kind of copy", "format",
++                                          "endian or array", "no owner",         "other format", "layout",
++                                          "not whole",       "no pipeline"};
++
++struct DirectCopyStats {
++  std::chrono::steady_clock::time_point start{};
++  uint32_t count[std::size(kDirectCopyReasons)] = {};
++  std::string last[std::size(kDirectCopyReasons)];
++};
++DirectCopyStats direct_copy_stats;
++
++// The pixels every place in the console's memory was given by copies lately, to know which part of a texture there is
++// in use.
++struct CopiedArea {
++  uint32_t base, format, pitch;
++  // In this and in the previous period.
++  uint32_t right[2] = {}, bottom[2] = {};
++  uint64_t period = 0;
++};
++constexpr uint64_t kCopiedAreaFrames = 300;
++constexpr size_t kMaxCopiedAreas = 256;
++std::vector<CopiedArea> copied_areas;
++
++}  // namespace
++
++std::string VulkanRenderTargetCache::DescribeCopy(const draw_util::ResolveInfo& resolve_info) const {
++  const bool is_depth = resolve_info.IsCopyingDepth();
++  const draw_util::ResolveEdramInfo& edram_info =
++      is_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
++  return fmt::format("{}{}>{} {}x{} at {},{} to {:08X} pitch {} exp {}{}", is_depth ? "d" : "",
++                     uint32_t(edram_info.format), uint32_t(resolve_info.copy_dest_info.copy_dest_format),
++                     resolve_info.coordinate_info.width_div_8 << 3, resolve_info.height_div_8 << 3,
++                     resolve_info.copy_dest_coordinate_info.offset_x_div_8 << 3,
++                     resolve_info.copy_dest_coordinate_info.offset_y_div_8 << 3, resolve_info.copy_dest_base,
++                     resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5,
++                     int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias),
++                     resolve_info.copy_dest_info.copy_dest_swap ? " swap" : "");
++}
++
++bool VulkanRenderTargetCache::NoteCopiedArea(const draw_util::ResolveInfo& resolve_info) {
++  // Copies far from the start of their texture have a base of their own, so they count as reaching everywhere.
++  const uint32_t base = register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
++  const bool moved = resolve_info.copy_dest_base != base;
++  const auto& at = resolve_info.copy_dest_coordinate_info;
++  const uint32_t right = moved ? UINT32_MAX : (at.offset_x_div_8 + resolve_info.coordinate_info.width_div_8) << 3;
++  const uint32_t bottom = moved ? UINT32_MAX : (at.offset_y_div_8 + resolve_info.height_div_8) << 3;
++  const uint32_t format = uint32_t(resolve_info.copy_dest_info.copy_dest_format);
++  const uint32_t pitch = at.pitch_aligned_div_32;
++  const uint64_t period = command_processor_.GetCurrentFrame() / kCopiedAreaFrames;
++  auto area = std::find_if(copied_areas.begin(), copied_areas.end(), [&](const CopiedArea& other) {
++    return other.base == base && other.format == format && other.pitch == pitch;
++  });
++  if (area == copied_areas.end()) {
++    if (copied_areas.size() >= kMaxCopiedAreas) {
++      copied_areas.clear();
++    }
++    CopiedArea created{base, format, pitch};
++    // Unknown what was there before.
++    created.right[1] = created.bottom[1] = UINT32_MAX;
++    created.period = period;
++    copied_areas.push_back(created);
++    area = copied_areas.end() - 1;
++  }
++  if (area->period != period) {
++    const bool next = area->period + 1 == period;
++    area->right[1] = next ? area->right[0] : 0;
++    area->bottom[1] = next ? area->bottom[0] : 0;
++    area->right[0] = area->bottom[0] = 0;
++    area->period = period;
++  }
++  area->right[0] = std::max(area->right[0], right);
++  area->bottom[0] = std::max(area->bottom[0], bottom);
++  return !moved && !at.offset_x_div_8 && !at.offset_y_div_8 && right >= std::max(area->right[0], area->right[1]) &&
++         bottom >= std::max(area->bottom[0], area->bottom[1]);
++}
++
++VkPipeline VulkanRenderTargetCache::GetDirectCopyPipeline(uint32_t source, bool source_is_uint, uint32_t dest,
++                                                          bool convert, bool swap, uint32_t endian) {
++  const bool dest_64bpp = dest == uint32_t(xenos::ColorFormat::k_16_16_16_16_FLOAT);
++  const uint32_t key = source | (uint32_t(source_is_uint) << 7) | (dest << 8) | (uint32_t(convert) << 14) |
++                       (uint32_t(swap) << 15) | (endian << 16);
++  auto it = direct_copy_pipelines_.find(key);
++  if (it != direct_copy_pipelines_.end()) {
++    return it->second;
++  }
++  const std::string glsl = fmt::format(
++      "#version 450\n#extension GL_EXT_samplerless_texture_functions : require\n#define SOURCE {}\n"
++      "#define SOURCE_UINT {}\n#define DEST {}\n#define DEST_64BPP {}\n#define CONVERT {}\n#define SWAP {}\n"
++      "#define ENDIAN {}\n#define DEPTH_ROUND {}\n",
++      source, int(source_is_uint), dest, int(dest_64bpp), int(convert), int(swap), endian,
++      int(depth_float24_round())) + kDirectCopySource;
++  std::vector<uint32_t> spirv;
++  std::string error;
++  VkPipeline pipeline = VK_NULL_HANDLE;
++  if (command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, glsl, spirv, error)) {
++    pipeline = ui::vulkan::util::CreateComputePipeline(
++        command_processor_.GetVulkanDevice(),
++        source >= 100 ? direct_resolve_pipeline_layout_depth_ : direct_resolve_pipeline_layout_color_, spirv.data(),
++        spirv.size() * sizeof(uint32_t));
++  }
++  if (pipeline == VK_NULL_HANDLE) {
++    REXGPU_ERROR("DIRECTCOPY no pipeline for {} to {}: {}", source, dest, error);
++  }
++  direct_copy_pipelines_.emplace(key, pipeline);
++  return pipeline;
++}
++
++// Fills direct_copies_ if the whole copy can be done from render targets.
++bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& resolve_info,
++                                                draw_util::ResolveCopyShaderIndex copy_shader) {
++  direct_copies_.clear();
++  enum : size_t { kOk, kScaled, kShader, kFormat, kEndian, kNoOwner, kOtherFormat, kLayout, kNotWhole, kPipeline };
++  const size_t reason = [&]() -> size_t {
++    if (IsDrawResolutionScaled()) {
++      return kScaled;
++    }
++    using Shader = draw_util::ResolveCopyShaderIndex;
++    const bool convert = copy_shader == Shader::kFull32bpp || copy_shader == Shader::kFull64bpp;
++    if (!convert && copy_shader != Shader::kFast32bpp1x2xMSAA && copy_shader != Shader::kFast64bpp1x2xMSAA) {
++      return kShader;
++    }
++    const bool is_depth = resolve_info.IsCopyingDepth();
++    const draw_util::ResolveEdramInfo& edram_info =
++        is_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
++    const bool swap = resolve_info.copy_dest_info.copy_dest_swap != 0;
++    const uint32_t endian = uint32_t(resolve_info.copy_dest_info.copy_dest_endian);
++    if (endian > uint32_t(xenos::Endian::k16in32) || resolve_info.copy_dest_info.copy_dest_array) {
++      return kEndian;
++    }
++    if (edram_info.msaa_samples != xenos::MsaaSamples::k1X || direct_resolve_pipeline_layout_color_ == VK_NULL_HANDLE ||
++        direct_resolve_pipeline_layout_depth_ == VK_NULL_HANDLE) {
++      return kShader;
++    }
++    const uint32_t dest = uint32_t(resolve_info.copy_dest_info.copy_dest_format);
++    const auto color_format = xenos::GetStorageColorFormat(xenos::ColorRenderTargetFormat(edram_info.format));
++    uint32_t source;
++    bool source_is_uint = false;
++    if (is_depth) {
++      if (swap) {
++        return kFormat;
++      }
++      source = xenos::DepthRenderTargetFormat(edram_info.format) == xenos::DepthRenderTargetFormat::kD24FS8 ? 101 : 100;
++    } else {
++      switch (color_format) {
++        case xenos::ColorRenderTargetFormat::k_8_8_8_8:
++          if (convert) {
++            return kFormat;
++          }
++          break;
++        case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
++          if (!convert) {
++            return kFormat;
++          }
++          break;
++        case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
++        case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
++          // Swapping only happens to converted ones, and two channels have nothing to swap with.
++          if (swap && (!convert || color_format == xenos::ColorRenderTargetFormat::k_16_16_FLOAT)) {
++            return kFormat;
++          }
++          break;
++        default:
++          return kFormat;
++      }
++      if (convert) {
++        switch (xenos::ColorFormat(dest)) {
++          case xenos::ColorFormat::k_16_16_16_16_FLOAT:
++          case xenos::ColorFormat::k_2_10_10_10:
++          case xenos::ColorFormat::k_8_8_8_8:
++            if (color_format == xenos::ColorRenderTargetFormat::k_16_16_FLOAT) {
++              return kFormat;
++            }
++            break;
++          case xenos::ColorFormat::k_16_16_FLOAT:
++            if (color_format != xenos::ColorRenderTargetFormat::k_16_16_FLOAT) {
++              return kFormat;
++            }
++            break;
++          default:
++            return kFormat;
++        }
++      }
++      source = uint32_t(color_format);
++      GetColorOwnershipTransferVulkanFormat(color_format, xenos::MsaaSamples::k1X, &source_is_uint);
++    }
++
++    uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
++    GetResolveCopyEdramTileSpan(resolve_info, dump_base, dump_row_length_used, dump_rows, dump_pitch);
++    GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch, dump_rectangles_);
++    const uint32_t resolve_base = GetResolveCopyEdramBaseTiles(resolve_info);
++    if (!dump_pitch || dump_base < resolve_base) {
++      return kLayout;
++    }
++    const uint32_t tile_width =
++        xenos::kEdramTileWidthSamples >> uint32_t(!is_depth && resolve_info.color_edram_info.format_is_64bpp);
++    const auto& at = resolve_info.copy_dest_coordinate_info;
++    const DirectCopyArea area = {uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8 << 3),
++                                 uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8 << 3),
++                                 uint32_t(resolve_info.coordinate_info.width_div_8 << 3),
++                                 uint32_t(resolve_info.height_div_8 << 3),
++                                 uint32_t(at.offset_x_div_8 << 3),
++                                 uint32_t(at.offset_y_div_8 << 3)};
++    uint64_t covered = 0;
++    for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
++      auto* render_target = static_cast<VulkanRenderTarget*>(rectangle.render_target);
++      if (!render_target) {
++        return kNoOwner;
++      }
++      const RenderTargetKey key = render_target->key();
++      if (key.is_depth != uint32_t(is_depth) || key.msaa_samples != xenos::MsaaSamples::k1X ||
++          (is_depth ? key.resource_format != edram_info.format
++                    : xenos::GetStorageColorFormat(key.GetColorFormat()) != color_format)) {
++        return kOtherFormat;
++      }
++      if (key.GetPitchTiles() != dump_pitch) {
++        return kLayout;
++      }
++      ResolveCopyDumpRectangle::Dispatch parts[ResolveCopyDumpRectangle::kMaxDispatches];
++      const uint32_t part_count = rectangle.GetDispatches(dump_pitch, dump_row_length_used, parts);
++      for (uint32_t i = 0; i < part_count; ++i) {
++        DirectCopyPart part;
++        const DirectCopyPartResult result = PlanDirectCopyPart(
++            area, {dump_base - resolve_base + parts[i].offset, parts[i].width_tiles, parts[i].height_tiles},
++            resolve_base, key.base_tiles, dump_pitch, tile_width, xenos::kEdramTileHeightSamples, part);
++        if (result == DirectCopyPartResult::kUnsupported) {
++          return kLayout;
++        }
++        if (result == DirectCopyPartResult::kNothing) {
++          continue;
++        }
++        const DirectCopy copy = {render_target, part.source_x, part.source_y, part.dest_x,
++                                 part.dest_y,   part.width,    part.height};
++        if (copy.source_x + copy.width > key.GetWidth() ||
++            copy.source_y + copy.height > GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)) {
++          return kLayout;
++        }
++        covered += uint64_t(copy.width) * copy.height;
++        direct_copies_.push_back(copy);
++      }
++    }
++    if (covered != uint64_t(area.width) * area.height) {
++      return dump_rectangles_.empty() ? kNoOwner : kNotWhole;
++    }
++    direct_copy_pipeline_ = GetDirectCopyPipeline(source, source_is_uint, is_depth ? 0 : dest, convert, swap, endian);
++    direct_copy_depth_ = is_depth;
++    direct_copy_dest_64bpp_ = !is_depth && xenos::ColorFormat(dest) == xenos::ColorFormat::k_16_16_16_16_FLOAT;
++    direct_copy_scale_ = std::ldexp(1.0f, resolve_info.copy_dest_info.copy_dest_exp_bias);
++    direct_copy_pitch_ = resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5;
++    return direct_copy_pipeline_ == VK_NULL_HANDLE ? kPipeline : kOk;
++  }();
++
++  DirectCopyStats& stats = direct_copy_stats;
++  if (PassTimingWanted()) {
++    ++stats.count[reason];
++    if (stats.last[reason].empty()) {
++      stats.last[reason] = DescribeCopy(resolve_info);
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - stats.start >= std::chrono::seconds(5)) {
++      std::string line;
++      for (size_t i = 0; i < std::size(kDirectCopyReasons); ++i) {
++        if (stats.count[i]) {
++          line += fmt::format(" | {} {} ({})", kDirectCopyReasons[i], stats.count[i], stats.last[i]);
++        }
++      }
++      REXGPU_INFO("DIRECTCOPY{}", line);
++      stats = {};
++      stats.start = now;
++    }
++  }
++  if (reason != kOk) {
++    direct_copies_.clear();
++  }
++  return reason == kOk;
++}
++
++// The destination memory is already in its usage for writing from compute shaders.
++void VulkanRenderTargetCache::RecordDirectCopy(VkDescriptorSet dest_descriptor_set) {
++  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
++  for (const DirectCopy& copy : direct_copies_) {
++    VulkanRenderTarget& render_target = *copy.render_target;
++    SetBarrierSource(BarrierSource::kRenderTarget);
++    command_processor_.PushImageMemoryBarrier(
++        render_target.image(),
++        ui::vulkan::util::InitializeSubresourceRange(
++            direct_copy_depth_ ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT),
++        render_target.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, render_target.current_access_mask(),
++        VK_ACCESS_SHADER_READ_BIT, render_target.current_layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    render_target.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
++                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++  }
++  const VkPipelineLayout layout =
++      direct_copy_depth_ ? direct_resolve_pipeline_layout_depth_ : direct_resolve_pipeline_layout_color_;
++  // Eight by eight groups of threads doing four pixels, or two of eight bytes.
++  const uint32_t group_width = direct_copy_dest_64bpp_ ? 16 : 32;
++  for (const DirectCopy& copy : direct_copies_) {
++    command_processor_.BindExternalComputePipeline(direct_copy_pipeline_);
++    const VkDescriptorSet descriptor_sets[] = {dest_descriptor_set, copy.render_target->GetDescriptorSetTransferSource()};
++    command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
++                                           uint32_t(rex::countof(descriptor_sets)), descriptor_sets, 0, nullptr);
++    const DirectCopyConstants constants = {{int32_t(copy.source_x), int32_t(copy.source_y)},
++                                           {copy.dest_x, copy.dest_y},
++                                           {copy.width, copy.height},
++                                           0,
++                                           direct_copy_pitch_,
++                                           direct_copy_scale_};
++    static_assert(sizeof(constants) == kDirectCopyConstantsSize);
++    command_buffer.CmdVkPushConstants(layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
++    command_processor_.SubmitBarriers(true);
++    SetDispatchSource(DispatchSource::kResolve);
++    command_buffer.CmdVkDispatch((copy.width + group_width - 1) / group_width, (copy.height + 7) / 8, 1);
++    PassTimingDispatchRecorded();
++  }
++}
+diff --git a/src/graphics/vulkan/pass_timing.h b/src/graphics/vulkan/pass_timing.h
+index fd06f1ac..0b282003 100644
+--- a/src/graphics/vulkan/pass_timing.h
++++ b/src/graphics/vulkan/pass_timing.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <string>
+ 
+ namespace rex::graphics::vulkan {
+ 
+@@ -55,6 +56,12 @@ extern DispatchSource pass_timing_dispatch_source;
+ // vulkan_android_pass_timing is off.
+ inline void SetDispatchSource(DispatchSource source) { pass_timing_dispatch_source = source; }
+ 
++// Whether vulkan_android_pass_timing is on.
++bool PassTimingWanted();
++
++// Names what the dispatches recorded from now on belong to, for the time of each (empty - nothing).
++void SetDispatchDetail(std::string detail);
++
+ // Defined in command_processor.cpp. Called right after each CmdVkDispatch: counts the dispatch
+ // for pass_timing_dispatch_source if the open submission is timed, and resets the source to
+ // kOther.
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 892d3558..56e5c91d 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -39,11 +39,18 @@
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
++#include <rex/phone_defaults.h>
+ #include <rex/ui/vulkan/util.h>
++#include "direct_copy_plan.h"
+ #include "pass_timing.h"
+ 
+ REXCVAR_DECLARE(std::string, vulkan_fxaa_scene_shaders);
+ 
++REXCVAR_DEFINE_INT32(vulkan_direct_copies, REX_PHONE_DEFAULT(3, 0), "GPU/Vulkan",
++                     "Shorter ways for the copies of finished pictures, sum of: 1 - write them to the console's memory "
++                     "in one step, 2 - also fill the texture that is read next when it was out of date")
++    .range(0, 3)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ REXCVAR_DEFINE_BOOL(vulkan_direct_passes, false, "GPU/Vulkan",
+                     "Probe direct rendering with a vertex barrier before guest draw two")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -627,7 +634,7 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
+     VkPushConstantRange push_constant_range;
+     push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+     push_constant_range.offset = 0;
+-    push_constant_range.size = sizeof(DirectResolvePushConstants);
++    push_constant_range.size = kDirectCopyConstantsSize;
+     VkPipelineLayoutCreateInfo pipeline_layout_create_info;
+     pipeline_layout_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+     pipeline_layout_create_info.pNext = nullptr;
+@@ -1044,6 +1051,12 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
+     }
+   }
+   direct_resolve_pipelines_.clear();
++  for (const auto& pair : direct_copy_pipelines_) {
++    if (pair.second != VK_NULL_HANDLE) {
++      dfn.vkDestroyPipeline(device, pair.second, nullptr);
++    }
++  }
++  direct_copy_pipelines_.clear();
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                          direct_resolve_pipeline_layout_depth_);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+@@ -1157,6 +1170,8 @@ void VulkanRenderTargetCache::EndSubmission() {
+   }
+ }
+ 
++#include "direct_copy_vulkan.inc"
++
+ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+                                       VulkanSharedMemory& shared_memory,
+                                       VulkanTextureCache& texture_cache,
+@@ -1199,8 +1214,16 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+       const draw_util::ResolveCopyShaderInfo& copy_shader_info =
+           draw_util::resolve_copy_shader_info[size_t(copy_shader)];
+       bool direct_resolved = false;
++      bool direct_copy = false;
++      if (PassTimingWanted()) {
++        SetDispatchDetail(DescribeCopy(resolve_info));
++      }
++      const int32_t direct_copies = REXCVAR_GET(vulkan_direct_copies);
+       if (GetPath() == Path::kHostRenderTargets) {
+-        if (REXCVAR_GET(direct_host_resolve)) {
++        direct_copy = (direct_copies & kDirectCopyToMemory) && PrepareDirectCopy(resolve_info, copy_shader);
++        if (direct_copy) {
++          direct_resolved = true;
++        } else if (REXCVAR_GET(direct_host_resolve)) {
+           direct_resolved =
+               TryResolveCopyDirectly(resolve_info, copy_shader, draw_resolution_scaled);
+           if (direct_resolved) {
+@@ -1296,6 +1319,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+                               std::pair<uint32_t, uint32_t>(uint32_t(copy_dest_use_start),
+                                                             uint32_t(copy_dest_use_length)));
+           }
++          if (direct_copy) {
++            RecordDirectCopy(descriptor_set_dest);
++          } else {
+           UseEdramBuffer(EdramBufferUsage::kComputeRead);
+           command_processor_.BindExternalComputePipeline(
+               resolve_copy_pipelines_[size_t(copy_shader)]);
+@@ -1323,6 +1349,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+           SetDispatchSource(DispatchSource::kResolve);
+           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
+           PassTimingDispatchRecorded();
++          }
+ 
+           // gpu_native_resolves: the textures viewing the destination that are up to date now
+           // stay up to date if the resolved region is also copied into them on the host.
+@@ -1338,9 +1365,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+           // Invalidate textures and mark the range as scaled if needed.
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
++          const bool covers_used_area = NoteCopiedArea(resolve_info);
+           if (native_resolve) {
+-            WriteResolveToTextures(resolve_info, texture_cache);
++            WriteResolveToTextures(resolve_info, texture_cache,
++                                   covers_used_area && (direct_copies & kDirectCopyFillOutdatedTextures));
+           }
++          SetDispatchDetail({});
+           written_address_out = resolve_info.copy_dest_extent_start;
+           written_length_out = resolve_info.copy_dest_extent_length;
+           copied = true;
+@@ -6454,7 +6484,7 @@ bool VulkanRenderTargetCache::IsNativeResolveEligible(const draw_util::ResolveIn
+ }
+ 
+ void VulkanRenderTargetCache::WriteResolveToTextures(const draw_util::ResolveInfo& resolve_info,
+-                                                     VulkanTextureCache& texture_cache) {
++                                                     VulkanTextureCache& texture_cache, bool covers_used_area) {
+   auto fallback = [this](NativeResolveFallback reason) {
+     CountNativeResolveFallback(reason);
+     ReportNativeResolves();
+@@ -6654,6 +6684,7 @@ void VulkanRenderTargetCache::WriteResolveToTextures(const draw_util::ResolveInf
+   }
+   // The depth-only view for depth, the view with the image format for color.
+   write.source_view = render_target.view_depth_color();
++  write.covers_used_area = covers_used_area;
+   write.dest_x = resolve_info.copy_dest_coordinate_info.offset_x_div_8 << 3;
+   write.dest_y = resolve_info.copy_dest_coordinate_info.offset_y_div_8 << 3;
+   write.width = width;
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index 42f7297b..d326d1f3 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -1321,6 +1321,14 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+                                                                bool load_mips) {
+   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
+   TextureKey texture_key = vulkan_texture.key();
++  struct DetailScope {
++    ~DetailScope() { SetDispatchDetail({}); }
++  } detail_scope;
++  if (PassTimingWanted()) {
++    SetDispatchDetail(fmt::format("{}x{} format {} at {:08X}{}{}", texture_key.GetWidth(), texture_key.GetHeight(),
++                                  uint32_t(texture_key.format), uint32_t(texture_key.base_page) << 12,
++                                  load_base ? " base" : "", load_mips ? " mips" : ""));
++  }
+ 
+   // Get the pipeline.
+   const HostFormatPair& host_format_pair = GetHostFormatPair(texture_key);
+@@ -2567,11 +2575,13 @@ void VulkanTextureCache::WriteNativeResolveToTextures(const NativeResolveWrite&
+       ++counts.incompatible;
+       return;
+     }
+-    if (!texture.base_up_to_date_before_resolve()) {
++    auto& vulkan_texture = static_cast<VulkanTexture&>(texture);
++    // One that never had anything in it is loaded once first.
++    if (!texture.base_up_to_date_before_resolve() &&
++        !(write.covers_used_area && vulkan_texture.usage() != VulkanTexture::Usage::kUndefined)) {
+       ++counts.not_up_to_date;
+       return;
+     }
+-    auto& vulkan_texture = static_cast<VulkanTexture&>(texture);
+     if (vulkan_texture.image() == VK_NULL_HANDLE) {
+       ++counts.replacement;
+       return;

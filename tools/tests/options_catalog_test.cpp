@@ -211,11 +211,13 @@ void TestPlatformMenuNames() {
 #if defined(__ANDROID__)
   constexpr std::string_view title_en = "DEVICE OPTIONS";
   constexpr std::string_view title_es = "OPCIONES DEL DISPOSITIVO";
+  constexpr std::string_view kShortcutId = "gow2_menu_shortcut";
   constexpr std::string_view entry_en = "Options > Device Options";
   constexpr std::string_view entry_es = "Opciones > Opciones del dispositivo";
 #else
   constexpr std::string_view title_en = "PC OPTIONS";
   constexpr std::string_view title_es = "OPCIONES DE PC";
+  constexpr std::string_view kShortcutId = "menu_shortcut";
   constexpr std::string_view entry_en = "Options > PC Options";
   constexpr std::string_view entry_es = "Opciones > Opciones de PC";
 #endif
@@ -223,7 +225,7 @@ void TestPlatformMenuNames() {
          "English menu title matches the platform");
   Expect(options::Text(options::TextId::kTitle, options::Lang::kEs) == title_es,
          "Spanish menu title matches the platform");
-  const options::Setting* shortcut = options::FindSetting("menu_shortcut");
+  const options::Setting* shortcut = options::FindSetting(kShortcutId);
   Expect(shortcut != nullptr, "menu shortcut exists");
   if (!shortcut) return;
   Expect(shortcut->help_en.find(entry_en) != std::string_view::npos,
@@ -249,14 +251,15 @@ int CountPage(options::Page page) {
 }
 
 void TestCounts() {
-  Expect(CountTab(options::Tab::kDisplay) == 17, "display has 17 rows including the aspect ratio, the field of view, HDR and its brightness settings, the menu size, keep 16:9 shape, the frame counter and the adaptive frame rate limit");
-  Expect(CountTab(options::Tab::kGraphics) == 62, "graphics has 62 rows including frame generation, keep original menus, the graphics API, renderer, draw source, anti-aliasing, quality heading, preset, render scale, 24 settings, texture pack, its folder, the pack builder, five neural filter rows and three preloading controls");
-  Expect(CountTab(options::Tab::kControls) == 18, "controls has 18 rows (controller buttons page, gyro aiming and the phone's two dead zones added)");
+  Expect(CountTab(options::Tab::kDisplay) == 18, "display has 18 rows including the game color filter, the aspect ratio, the field of view, HDR and its brightness settings, the menu size, keep 16:9 shape, the frame counter and the adaptive frame rate limit");
+  Expect(CountTab(options::Tab::kGraphics) == 61, "graphics has 61 rows including frame generation, keep original menus, the graphics API, renderer, draw source, anti-aliasing, quality heading, preset, render scale, 23 settings, texture pack, its folder, the pack builder, five neural filter rows and three preloading controls");
+  Expect(CountTab(options::Tab::kControls) == 19, "controls has 19 rows (controller buttons page, gyro aiming, vibration and the phone's two dead zones added)");
   Expect(CountTab(options::Tab::kTouch) == 7, "touch has 7 rows including the button layout");
   Expect(CountTab(options::Tab::kMultiplayer) == 18, "multiplayer has 18 rows including friendly fire, Go to player 1 and its key and controller rows, players 3+ dying ends the game and the four-player split-screen toggle");
   Expect(CountTab(options::Tab::kSaves) == 6, "saves has 6 rows including all chapters unlocked");
   Expect(CountTab(options::Tab::kAudio) == 3, "audio has 3 rows");
-  Expect(CountTab(options::Tab::kSystem) == 23, "system has 23 rows including report a problem, update installation, skip intro videos, the loading screen hold, the skip hint, show options at start and F12 screenshots");
+  Expect(CountTab(options::Tab::kJournal) == 2, "journal has 2 action rows (achievements and collectibles; statistics are listed inline below them)");
+  Expect(CountTab(options::Tab::kSystem) == 24, "system has 24 rows including the phone's menu shortcut, report a problem, update installation, skip intro videos, the loading screen hold, the skip hint, show options at start and F12 screenshots");
   Expect(CountPage(options::Page::kKeybinds) == 24, "keybinds page has 24 rows");
   Expect(CountPage(options::Page::kPadButtons) == 14, "controller buttons page has 14 rows");
   Expect(CountPage(options::Page::kHost) == 7, "host page has 7 rows");
@@ -308,19 +311,20 @@ void TestAndroidImageFilterPlatforms() {
 void TestGraphicsQualityRows() {
   namespace quality = rex::glue::graphics_quality;
   const auto* group = options::FindSetting("game_quality_group");
-  Expect(group && group->kind == options::Kind::kInfo && group->label_en == "Game quality" &&
-             group->label_es == "Calidad del juego", "quality group has a bilingual visible heading");
+  Expect(group && group->kind == options::Kind::kInfo && group->label_en == "Graphics quality" &&
+             group->label_es == "Calidad gráfica", "quality group has a bilingual visible heading");
   const auto* preset = options::FindSetting("gow2_gfx_preset");
   Expect(preset && preset->choices.size() == 4 && preset->choices.back().value == "custom",
          "quality preset exposes Low Medium High and derived Custom");
-  Expect(quality::Settings().size() == 24, "24 verified retail quality settings selected");
+  Expect(quality::Settings().size() == 23, "23 verified retail quality settings selected");
   for (const auto& setting : quality::Settings()) {
     const auto* row = options::FindSetting(setting.id);
     Expect(row != nullptr, std::string("quality setting in catalog: ") + std::string(setting.key));
     if (!row) continue;
     Expect(row->tab == options::Tab::kGraphics && row->kind == options::Kind::kChoice &&
-               row->apply == options::Apply::kRestart && row->platforms == options::kAllPlatforms &&
-               !row->advanced, "quality rows need restart and are available on both platforms");
+               row->apply == (quality::IsLive(setting.key) ? options::Apply::kNow : options::Apply::kRestart) &&
+               row->platforms == options::kAllPlatforms &&
+               !row->advanced, "quality rows need a restart unless they are live, and are available on both platforms");
     Expect(!row->help_en.empty() && !row->help_es.empty(), "quality row has help in both languages");
     Expect(row->choices.front().value == "auto", "quality row starts at platform default");
     for (std::string_view name : {"low", "medium", "high"}) {
@@ -575,7 +579,7 @@ void TestTexturePackBuilderRows() {
 void TestLauncherAudit() {
   const std::unordered_set<std::string_view> expected{"coop_check", "coop_go_to_player1",
                                                       "host_online", "host_status", "host_open",
-                                                      "host_close", "runtime_settings"};
+                                                      "host_close", "runtime_settings", "gow2_view_achievements"};
   std::unordered_set<std::string_view> found;
   for (const auto& setting : options::Catalog()) {
     if (setting.need == options::Need::kGameRunning) found.insert(setting.id);

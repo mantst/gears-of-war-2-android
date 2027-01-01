@@ -1,0 +1,57 @@
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index c271759..4e69d61 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -31,6 +31,8 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
+     .allowed({"sdl", "xinput"});
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
++REXCVAR_DEFINE_BOOL(input_vibration, true, "Input",
++                    "Controller rumble and, on Android with touch controls, phone vibration.");
+ REXCVAR_DEFINE_DOUBLE(pad_left_dead_zone, -1.0, "Input",
+                       "The whole radial dead zone of the left stick of physical controllers, 0 to "
+                       "0.9, for a game whose own is turned off; -1 = not in use");
+@@ -301,6 +303,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+   std::vector<DeviceId> ids;
+   assignment_->DevicesForUser(user_index, ids);
+ 
++  static bool vibration_silenced[4] = {};
++  X_INPUT_VIBRATION zero = {};
++  const bool enabled = REXCVAR_GET(input_vibration);
++  if (enabled) {
++    if (user_index < 4) {
++      vibration_silenced[user_index] = false;
++    }
++  } else {
++    if (user_index < 4 && vibration_silenced[user_index]) {
++      return ids.empty() ? X_ERROR_DEVICE_NOT_CONNECTED : X_ERROR_SUCCESS;
++    }
++    if (user_index < 4) {
++      vibration_silenced[user_index] = true;
++    }
++    vibration = &zero;
++  }
++
+   // Every pad on this user belongs to the same player, so all of them buzz.
+   // Only pads decide the result: synthetic devices accept any vibration and
+   // would otherwise report success for a pad that never rumbled.
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index df006d4..9221cff 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -277,7 +277,14 @@ else()
+     endif()
+ endif()
+ set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+-set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
++# Android: the phone's built-in vibrator (VIBRATOR_SERVICE via SDL_OpenHaptic) for touch-control
++# vibration. Controller rumble goes through the joystick code and does not need it, so other
++# platforms keep it off.
++if(ANDROID)
++    set(SDL_HAPTIC ON CACHE BOOL "" FORCE)
++else()
++    set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
++endif()
+ # Android: the phone gyroscope for gyro aiming (SDL_OpenSensor). Controller gyros go through the
+ # joystick code and do not need it, so the other platforms keep it off.
+ if(ANDROID)

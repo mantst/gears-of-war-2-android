@@ -33,6 +33,8 @@ set(GOW2_RECOMP_DEBUG_INFO "line-tables-only" CACHE STRING
     "Debug info for the recompiled code: line-tables-only, full or none")
 # Opt-in ThinLTO for the game library: -flto=thin plus the linker's ThinLTO cache in the build directory.
 option(GOW2_ANDROID_THINLTO "Enable ThinLTO for the libgow2 game library" OFF)
+# The command file, scripted pads and cheats of the tests (src/gow2_test_switches.h). Never in a release.
+option(GOW2_ANDROID_TEST_SWITCHES "Keep the test switches in the phone app" OFF)
 
 if(NOT EXISTS "${GOW2_REXSDK_DIR}/CMakeLists.txt" OR
    NOT EXISTS "${GOW2_REXSDK_DIR}/include/rex/main_android.h")
@@ -168,6 +170,9 @@ foreach(_windows_only IN LISTS GOW2_WINDOWS_ONLY_SOURCES)
 endforeach()
 add_library(gow2 SHARED ${GOW2_SOURCES} gow2_android_glue.cpp gow2_gpu_driver.cpp)
 target_compile_definitions(gow2 PRIVATE GOW2_VERSION="${GOW2_VERSION}")
+if(GOW2_ANDROID_TEST_SWITCHES)
+    target_compile_definitions(gow2 PRIVATE GOW2_ANDROID_TEST_SWITCHES)
+endif()
 target_include_directories(gow2 PRIVATE
     "${GOW2_GENERATED_INCLUDE_ROOT}"
     "${GOW2_ROOT}/src"
@@ -175,7 +180,11 @@ target_include_directories(gow2 PRIVATE
     # rex_app.h reaches imgui.h, which an installed SDK ships in its include folder; rexruntime
     # links imgui privately, so a source-tree build has to name its headers here.
     "$<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>"
+    # xxhash.h (gow2_shader_list.cpp): the hash the SDK names its stored shaders by.
+    "$<TARGET_PROPERTY:xxhash,INTERFACE_INCLUDE_DIRECTORIES>"
 )
+set_source_files_properties("${GOW2_ROOT}/src/gow2_shader_list.cpp" PROPERTIES
+    OBJECT_DEPENDS "${GOW2_ROOT}/src/data/shader_list.bin")
 # renderdoc: the header that rex/ui/vulkan/instance.h includes (gow2_gpu_driver.cpp).
 target_link_libraries(gow2 PRIVATE gow2_recomp rex::runtime adrenotools renderdoc log)
 target_link_options(gow2 PRIVATE -Wl,--no-undefined)

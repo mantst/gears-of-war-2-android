@@ -137,6 +137,11 @@ Changing an individual row away from its preset displays Custom. Custom is a
 status/choice that preserves individual values. The preset does not clear raw
 advanced overrides.
 
+Bloom and Depth of field do not change `[SystemSettings]`. The game draws both in one step with its colour filter, and
+its own `DepthOfField` switch takes the colours away too, while its `Bloom` switch does nothing on its own.
+`src/gow2_screen_effects.cpp` sets the strength of the glow or the blur to zero instead, at once. There is no row for
+`UseHighQualityBloom`: off is a way of drawing that the console never used, and it blurs the picture.
+
 The table gives the exact cvar choices and preset mappings. All controls also
 accept `auto`; boolean controls accept `on` and `off`.
 
@@ -147,12 +152,11 @@ accept `auto`; boolean controls accept `on` and `off`.
 | Dynamic lights | `gow2_gfx_dynamic_lights` | `on`, `off` | `on` | `on` | `on` |
 | Composite dynamic lights | `gow2_gfx_composite_dynamic_lights` | `on`, `off` | `on` | `on` | `on` |
 | Bloom | `gow2_gfx_bloom` | `on`, `off` | `off` | `on` | `on` |
-| High quality bloom | `gow2_gfx_use_high_quality_bloom` | `on`, `off` | `off` | `off` | `on` |
-| Motion blur | `gow2_gfx_motion_blur` | `on`, `off` | `off` | `off` | `on` |
-| Depth of field | `gow2_gfx_depth_of_field` | `on`, `off` | `off` | `on` | `on` |
+| Motion blur | `gow2_gfx_motion_blur` | `off`, `low`, `on` (shown as High) | `off` | `off` | `on` |
+| Depth of field | `gow2_gfx_depth_of_field` | `off`, `low`, `on` (shown as High) | `off` | `on` | `on` |
 | Ambient occlusion | `gow2_gfx_ambient_occlusion` | `on`, `off` | `off` | `off` | `on` |
 | Lens flares | `gow2_gfx_lens_flares` | `on`, `off` | `off` | `on` | `on` |
-| Distortion | `gow2_gfx_distortion` | `on`, `off` | `off` | `on` | `on` |
+| Heat haze | `gow2_gfx_distortion` | `on`, `off` | `off` | `on` | `on` |
 | Static decals | `gow2_gfx_static_decals` | `on`, `off` | `on` | `on` | `on` |
 | Dynamic decals | `gow2_gfx_dynamic_decals` | `on`, `off` | `off` | `on` | `on` |
 | Fog volumes | `gow2_gfx_fog_volumes` | `on`, `off` | `off` | `on` | `on` |

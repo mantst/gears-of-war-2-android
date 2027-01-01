@@ -71,32 +71,25 @@ REXCVAR_DEFINE_STRING(gow2_gfx_composite_dynamic_lights, "auto", "graphics",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
     .allowed({"auto", "on", "off"});
 REXCVAR_DEFINE_STRING(gow2_gfx_bloom, "auto", "graphics",
-                      "Game quality: auto keeps the platform default; changed at next start.")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
-    .allowed({"auto", "on", "off"});
-REXCVAR_DEFINE_STRING(gow2_gfx_use_high_quality_bloom, "auto", "graphics",
-                      "Game quality: auto keeps the platform default; changed at next start.")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+                      "Game quality: auto keeps the platform default.")
     .allowed({"auto", "on", "off"});
 REXCVAR_DEFINE_STRING(gow2_gfx_motion_blur, "auto", "graphics",
                       "Game quality: auto keeps the platform default; changed at next start.")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
-    .allowed({"auto", "on", "off"});
+    .allowed({"auto", "off", "low", "on"});
 REXCVAR_DEFINE_STRING(gow2_gfx_depth_of_field, "auto", "graphics",
-                      "Game quality: auto keeps the platform default; changed at next start.")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
-    .allowed({"auto", "on", "off"});
+                      "Game quality: auto keeps the platform default.")
+    .allowed({"auto", "off", "low", "on"});
 REXCVAR_DEFINE_STRING(gow2_gfx_ambient_occlusion, "auto", "graphics",
                       "Game quality: auto keeps the platform default; changed at next start.")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
-    .allowed({"auto", "on", "off"});
+    .allowed({"auto", "off", "medium", "on"});
 REXCVAR_DEFINE_STRING(gow2_gfx_lens_flares, "auto", "graphics",
                       "Game quality: auto keeps the platform default; changed at next start.")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
     .allowed({"auto", "on", "off"});
 REXCVAR_DEFINE_STRING(gow2_gfx_distortion, "auto", "graphics",
-                      "Game quality: auto keeps the platform default; changed at next start.")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+                      "Game quality: auto keeps the platform default.")
     .allowed({"auto", "on", "off"});
 REXCVAR_DEFINE_STRING(gow2_gfx_static_decals, "auto", "graphics",
                       "Game quality: auto keeps the platform default; changed at next start.")
@@ -878,7 +871,7 @@ CoalescedOptions CoalescedOptionsFromCvars() {
 #endif
   o.system_settings = graphics_quality::Compose(android, [](std::string_view id) {
     return rex::cvar::Query<std::string>(id);
-  }, REXCVAR_GET(gow2_system_settings));
+  }, REXCVAR_GET(gow2_system_settings), android && rex::cvar::Query<bool>("vulkan_host_ao"));
   // Widescreen: the game's own resolution setting follows the back buffer it now builds (same digit
   // count as 1280 / 720, so the bundle does not grow), and the shadow map gets smaller to fit.
   if (const int ws = WidescreenBackBufferWidth(); ws > 0 && ws < 10000) {

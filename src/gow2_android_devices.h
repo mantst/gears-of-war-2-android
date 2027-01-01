@@ -19,6 +19,8 @@ float BatteryTemperature();
 bool RestartApp();
 // Opens the app's "Report a problem" dialog. False when the app has none.
 bool ShowProblemReport();
+// Whether the phone's graphics chip is an Adreno, the one Qualcomm's GSR filter is made for.
+bool HasAdrenoGpu();
 // For a wanted exit. The process then ends without onPause, where the app removes its marker
 // (LaunchMarker.java); left behind, the next start says that the game closed unexpectedly.
 void RemoveLaunchMarker();

@@ -1,0 +1,161 @@
+diff --git a/include/rex/graphics/depth_probe.h b/include/rex/graphics/depth_probe.h
+index 44e1759..f2294f6 100644
+--- a/include/rex/graphics/depth_probe.h
++++ b/include/rex/graphics/depth_probe.h
+@@ -4,6 +4,12 @@
+ #include <cstdint>
+ #include <vector>
+ 
++namespace rex::graphics {
++// Number of the game's view (AddCamera below) that the latest draw belongs to, 0 = not told. Only for the thread that
++// draws, in the graphics library.
++extern uint32_t g_native_draw_view;
++}  // namespace rex::graphics
++
+ namespace rex::graphics::depth_probe {
+ 
+ constexpr uint32_t kTileSize = 8;       // pixels per side
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 3621eb5..b3e8b06 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -452,6 +452,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void RunDepthProbe(uint32_t written_address, uint32_t written_length);
+   void ShutdownDepthProbe();
+   void DepthProbeDraw();
++  void DepthProbeViewport(uint32_t view_width, uint32_t view_height);
+   void TakeDepthPicture();
+   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
+   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index e2c445f..0c61734 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -1405,8 +1405,12 @@ bool CommandProcessor::ExecutePacketType3_ME_INIT(memory::RingBuffer* reader, ui
+   return true;
+ }
+ 
++// Number of the game's view that the latest draw belongs to, from the snapshot's spare word; 0 = not told.
++uint32_t g_native_draw_view = 0;
++
+ bool CommandProcessor::ApplyNativeDrawSnapshot(const native_frontend::NativeDrawSnapshot* snapshot,
+                                                uint32_t packet) {
++  if (snapshot->reserved) g_native_draw_view = snapshot->reserved;
+   NativeFrontendStats& stats = g_native_frontend_stats;
+     const RegisterFile& regs = *register_file_;
+     if (REXCVAR_GET(gpu_native_frontend_verify)) {
+diff --git a/src/graphics/vulkan/depth_probe_vulkan.inc b/src/graphics/vulkan/depth_probe_vulkan.inc
+index 301503d..0f5a0c7 100644
+--- a/src/graphics/vulkan/depth_probe_vulkan.inc
++++ b/src/graphics/vulkan/depth_probe_vulkan.inc
+@@ -50,6 +50,12 @@ struct DepthProbe {
+   bool logged = false;
+   uint64_t camera = 0;  // of the scene being drawn
+   uint32_t draws = 0;
++  uint32_t pictures = 0, told = 0, differed = 0;
++  // A render scale below 100 % makes the view smaller than the copy. Of the scene's draws looked at: how many had the
++  // view's viewport, how many another one, and the latest other one (left, top, width, height).
++  uint32_t fitting = 0, other = 0;
++  float other_viewport[4] = {};
++  uint32_t refused = 0;
+ };
+ DepthProbe g_depth_probe;
+ 
+@@ -93,6 +99,28 @@ void VulkanCommandProcessor::TakeDepthPicture() {
+   }
+ }
+ 
++// Does this draw belong to the scene, and does it fill the view from the corner?
++void VulkanCommandProcessor::DepthProbeViewport(uint32_t view_width, uint32_t view_height) {
++  DepthProbe& probe = g_depth_probe;
++  uint32_t where = 0;
++  if (!depth_probe::FindCamera(reinterpret_cast<const float*>(&(*register_file_)[XE_GPU_REG_SHADER_CONSTANT_000_X]),
++                               false, where)) {
++    return;
++  }
++  const float half_width = std::fabs(register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE));
++  const float half_height = std::fabs(register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE));
++  const float viewport[4] = {register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) - half_width,
++                             register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) - half_height,
++                             half_width * 2.0f, half_height * 2.0f};
++  if (std::fabs(viewport[0]) <= 1.0f && std::fabs(viewport[1]) <= 1.0f &&
++      std::fabs(viewport[2] - float(view_width)) <= 1.0f && std::fabs(viewport[3] - float(view_height)) <= 1.0f) {
++    ++probe.fitting;
++  } else {
++    ++probe.other;
++    std::copy(std::begin(viewport), std::end(viewport), probe.other_viewport);
++  }
++}
++
+ // While the scene is drawn its camera is in the vertex shader constants.
+ void VulkanCommandProcessor::DepthProbeDraw() {
+   DepthProbe& probe = g_depth_probe;
+@@ -106,8 +134,15 @@ void VulkanCommandProcessor::DepthProbeDraw() {
+       TakeDepthPicture();
+     }
+   }
+-  if (probe.camera || (probe.draws & 15)) return;
++  if (probe.draws & 15) return;
+   uint32_t view_width, view_height;
++  if (probe.camera) {
++    if (probe.draws & 63) return;
++    depth_probe::GetWantedView(view_width, view_height);
++    const uint32_t pitch = register_file_->Get<reg::RB_SURFACE_INFO>().surface_pitch;
++    if (view_width && pitch > rex::align(view_width, UINT32_C(32))) DepthProbeViewport(view_width, view_height);
++    return;
++  }
+   depth_probe::GetWantedView(view_width, view_height);
+   if (!view_width || register_file_->Get<reg::RB_SURFACE_INFO>().surface_pitch < view_width) return;
+   uint32_t where = 0;
+@@ -137,10 +172,28 @@ void VulkanCommandProcessor::RunDepthProbe(uint32_t written_address, uint32_t wr
+   const uint32_t height = size.copy_dest_height;
+   const auto depth_format = register_file_->Get<reg::RB_DEPTH_INFO>().depth_format;
+   const bool wanted = depth_format == xenos::DepthRenderTargetFormat::kD24FS8 &&
+-                      pitch == rex::align(view_width, UINT32_C(32)) && height + 32 > view_height &&
++                      pitch >= rex::align(view_width, UINT32_C(32)) && height + 32 > view_height &&
+                       written_address == base && !texture_cache_->IsDrawResolutionScaled() &&
+                       written_length >= pitch * (std::min(height, view_height) & ~UINT32_C(31)) * 4;
+   if (!wanted) return;
++  if (pitch != rex::align(view_width, UINT32_C(32))) {
++    // The view is only a part of the copy, or this is another copy such as a shadow: take it only if most of the
++    // scene was drawn from the corner in the size of the view, and its camera is still set.
++    const float* v = probe.other_viewport;
++    const uint32_t fitting = probe.fitting, other = probe.other;
++    uint32_t at = 0;
++    const bool camera_set =
++        depth_probe::FindCamera(reinterpret_cast<const float*>(&(*register_file_)[XE_GPU_REG_SHADER_CONSTANT_000_X]),
++                                false, at) != 0;
++    if (!camera_set || fitting <= other) {
++      if (probe.refused++ % 600 == 0) {
++        REXGPU_WARN("DEPTHPROBE depth copy {}x{} of view {}x{} not used ({} so far): camera {}, {} draws fit, {} others, "
++                    "last at {},{} in {}x{}", pitch, height, view_width, view_height, probe.refused, camera_set, fitting,
++                    other, v[0], v[1], v[2], v[3]);
++      }
++      return;
++    }
++  }
+   if (!probe.logged) {
+     probe.logged = true;
+     REXGPU_INFO("DEPTHPROBE depth copy {}x{} of view {}x{} used", pitch, height, view_width, view_height);
+@@ -226,8 +279,21 @@ void VulkanCommandProcessor::RunDepthProbe(uint32_t written_address, uint32_t wr
+   const uint64_t camera = depth_probe::FindCamera(
+       reinterpret_cast<const float*>(&(*register_file_)[XE_GPU_REG_SHADER_CONSTANT_000_X]), false, where);
+   if (camera) probe.camera = camera;
++  // The game's own word for it is certain: equal cameras (standing still) cannot be told apart by their matrices.
++  if (g_native_draw_view) {
++    ++probe.told;
++    probe.differed += probe.camera != g_native_draw_view;
++    probe.camera = g_native_draw_view;
++    g_native_draw_view = 0;
++  }
++  if (++probe.pictures == 600) {
++    REXGPU_INFO("DEPTHPROBE {} pictures, view told by the game for {}, the matrices said otherwise for {}", probe.pictures,
++                probe.told, probe.differed);
++    probe.pictures = probe.told = probe.differed = 0;
++  }
+   slot.camera = probe.camera;
+   probe.camera = 0;
+   probe.draws = 0;
++  probe.fitting = probe.other = 0;
+   probe.next = (probe.next + 1) % uint32_t(std::size(probe.slots));
+ }

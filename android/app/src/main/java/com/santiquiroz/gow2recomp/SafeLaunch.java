@@ -11,7 +11,10 @@ final class SafeLaunch {
                 "--vulkan_sparse_shared_memory=false",
                 "--resolution_scale=1",
                 "--present_effect=bilinear",
-                "--gow2_gfx_light_environment_shadows=off"
+                "--gow2_gfx_light_environment_shadows=off",
+                // Leave the stored shaders unread, on the SDK side and the game side (the shader list).
+                "--vulkan_shader_storage_skip=true",
+                "--store_shaders=false"
         };
     }
 

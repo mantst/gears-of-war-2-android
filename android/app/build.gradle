@@ -104,7 +104,7 @@ android {
 
     defaultConfig {
         // The fork's own id, so it installs next to the original app; the Java package stays the original one.
-        applicationId = 'io.github.mantst.gow2'
+        applicationId = 'io.github.mantst.g2native'
         minSdk = 29
         targetSdk = 36
         versionCode = portVersionCode

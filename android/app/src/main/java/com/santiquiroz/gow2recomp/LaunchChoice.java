@@ -9,14 +9,19 @@ final class LaunchChoice {
 
     // The same choices as the game's own menu (gow2_options_phone.cpp).
     static final LaunchChoice RESOLUTION = new LaunchChoice(
-            new String[]{"resolution_scale", "gow2_render_scale"}, 2, new String[][]{
-                    {"1", "\"75\""}, {"1", "\"85\""}, {"1", "\"100\""}, {"2", "\"75\""}});
+            new String[]{"resolution_scale", "gow2_render_scale"}, 1, new String[][]{
+                    {"1", "\"75\""}, {"1", "\"100\""}, {"2", "\"75\""}});
     static final LaunchChoice FRAMERATE = new LaunchChoice(
             new String[]{"gow2_unlock_fps", "gow2_fps_cap"}, 0, new String[][]{
                     {"true", "30"}, {"true", "45"}, {"true", "60"}, {"true", "0"}});
     static final LaunchChoice ASPECT = new LaunchChoice(
             new String[]{"gow2_widescreen", "present_letterbox"}, 0, new String[][]{
                     {"\"auto\"", "true"}, {"\"off\"", "true"}});
+
+    // How long a start may prepare stored shaders: 30 seconds, or until all are done (0).
+    static final int ALL_SHADERS = 1;
+    static final LaunchChoice SHADERS = new LaunchChoice(
+            new String[]{"vulkan_shader_prepare_seconds"}, 0, new String[][]{{"30"}, {"0"}});
 
     private final String[] keys;
     private final int defaultIndex;

@@ -1,0 +1,32 @@
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 9cdc89a..7a90846 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -443,14 +443,6 @@ void TextureCache::BeginFrame() {
+   // sure bindings are reset so a new attempt will surely be made if the texture
+   // is requested again.
+   ResetTextureBindings();
+-#if REX_PLATFORM_ANDROID
+-  static uint64_t logged_at = 0;
+-  const uint64_t now = rex::chrono::Clock::QueryHostUptimeMillis();
+-  if (now >= logged_at + 10000) {
+-    logged_at = now;
+-    REXGPU_INFO("TEXTURESIZE {} MB in {} textures", textures_total_host_memory_usage_ >> 20, textures_.size());
+-  }
+-#endif
+ }
+ 
+ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index be7ca81..52ae346 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -7658,7 +7658,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+ #if REX_PLATFORM_ANDROID
+     static uint64_t memory_logged_at = 0;
+     const uint64_t memory_now = rex::chrono::Clock::QueryHostUptimeMillis();
+-    if (memory_now >= memory_logged_at + 10000) {
++    if (memory_now >= memory_logged_at + 60000) {
+       memory_logged_at = memory_now;
+       uint64_t texture_blocks = 0, texture_used = 0;
+       texture_cache_->GetMemoryBlocks(texture_blocks, texture_used);

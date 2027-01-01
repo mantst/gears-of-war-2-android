@@ -4,21 +4,19 @@ package com.santiquiroz.gow2recomp;
 
 import android.app.Activity;
 import android.graphics.Rect;
-import android.graphics.Typeface;
 import android.os.Build;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.santiquiroz.gow2recomp.setup.ByteSize;
-
-import java.io.File;
 
 final class GameSetupScreen {
     interface Actions {
@@ -34,24 +32,31 @@ final class GameSetupScreen {
     private static final int GAP_DP = 16;
     private static final int TITLE_SP = 24;
     private static final int BODY_SP = 16;
+    private static final int HINT_SP = 14;
 
     private final Activity activity;
     private final Button chooseButton;
     private final Button isoButton;
     private final Button checkButton;
+    private final CheckBox allShadersBox;
     private final ProgressBar progressBar;
     private final TextView statusText;
     private final ScrollView root;
 
-    GameSetupScreen(Activity activity, File gameDir, Actions actions) {
+    GameSetupScreen(Activity activity, boolean allShaders, Actions actions) {
         this.activity = activity;
         chooseButton = button(R.string.setup_choose_folder, v -> actions.onChooseFolder());
         isoButton = button(R.string.setup_choose_iso, v -> actions.onChooseIso());
         checkButton = button(R.string.setup_check_again, v -> actions.onCheckAgain());
+        // Stays usable while the files are copied.
+        allShadersBox = new CheckBox(activity);
+        allShadersBox.setText(R.string.setup_all_shaders);
+        allShadersBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, BODY_SP);
+        allShadersBox.setChecked(allShaders);
         progressBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         statusText = text("", BODY_SP);
         root = new ScrollView(activity);
-        root.addView(column(gameDir));
+        root.addView(column());
         applySafeAreaPadding();
         showChoice("");
     }
@@ -94,6 +99,10 @@ final class GameSetupScreen {
         return root;
     }
 
+    boolean wantsAllShaders() {
+        return allShadersBox.isChecked();
+    }
+
     void showChoice(String message) {
         setButtonsEnabled(true);
         progressBar.setVisibility(View.GONE);
@@ -114,13 +123,13 @@ final class GameSetupScreen {
         statusText.setText(R.string.setup_copying);
     }
 
-    void showProgress(long copiedBytes, long totalBytes, String relativePath) {
+    void showProgress(long copiedBytes, long totalBytes) {
         progressBar.setIndeterminate(false);
         progressBar.setMax(PROGRESS_SCALE);
         progressBar.setProgress(scaledProgress(copiedBytes, totalBytes));
         statusText.setVisibility(View.VISIBLE);
         statusText.setText(activity.getString(R.string.setup_progress,
-                ByteSize.format(copiedBytes), ByteSize.format(totalBytes), relativePath));
+                ByteSize.format(copiedBytes), ByteSize.format(totalBytes)));
     }
 
     static int scaledProgress(long copiedBytes, long totalBytes) {
@@ -131,18 +140,18 @@ final class GameSetupScreen {
         return (int) Math.min(PROGRESS_SCALE, scaled);
     }
 
-    private LinearLayout column(File gameDir) {
+    private LinearLayout column() {
         LinearLayout column = new LinearLayout(activity);
         column.setOrientation(LinearLayout.VERTICAL);
         int padding = dp(PADDING_DP);
         column.setPadding(padding, padding, padding, padding);
         column.addView(text(activity.getString(R.string.setup_title), TITLE_SP));
+        column.addView(text(activity.getString(R.string.setup_explanation), BODY_SP), spaced());
         column.addView(buttonRow(), spaced());
         column.addView(progressBar, spaced());
         column.addView(statusText, spaced());
-        column.addView(text(activity.getString(R.string.setup_gamepad_tip), BODY_SP), spaced());
-        column.addView(text(activity.getString(R.string.setup_explanation), BODY_SP), spaced());
-        column.addView(pathText(gameDir), spaced());
+        column.addView(allShadersBox, spaced());
+        column.addView(text(activity.getString(R.string.setup_gamepad_tip), HINT_SP), spaced());
         return column;
     }
 
@@ -166,13 +175,6 @@ final class GameSetupScreen {
         TextView view = new TextView(activity);
         view.setText(value);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
-        return view;
-    }
-
-    private TextView pathText(File gameDir) {
-        TextView view = text(gameDir.getAbsolutePath(), BODY_SP);
-        view.setTypeface(Typeface.MONOSPACE);
-        view.setTextIsSelectable(true);
         return view;
     }
 

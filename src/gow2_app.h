@@ -23,12 +23,16 @@
 #include "gow2_graphics_quality.h"
 #include "gow2_widescreen.h"
 #include "gow2_audio_volume.h"
+#include "gow2_screen_effects.h"
 #include "gow2_native_keys.h"
 #include "gow2_prompt_swap.h"
 #include "gow2_coop_network.h"
 #include "gow2_crash_watch.h"
 #include "gow2_disc_install.h"
 #include "gow2_fps_counter.h"
+#include "gow2_shader_list.h"
+#include "gow2_start_preset.h"
+#include "gow2_shader_screen.h"
 #include "gow2_frame_stats.h"
 #include "gow2_input_activity.h"
 #include "gow2_gpu_pick.h"
@@ -442,7 +446,12 @@ class Gow2App : public rex::ReXApp {
   // A device found at launch becomes this launch's default value, so the settings overlay's
   // "Save to config" does not write it to gow2.toml for a later launch without that device.
   static void SetLaunchDefault(const char* name, const std::string& value) {
-    if (rex::cvar::GetFlagSource(name) != rex::cvar::Source::kDefault) return;
+    if (rex::cvar::GetFlagSource(name) != rex::cvar::Source::kDefault) {
+      // The player's own value stays, but the menu's reset has to lead here and not to the SDK's default.
+      for (rex::cvar::FlagEntry& entry : rex::cvar::GetRegistry())
+        if (entry.name == name) entry.default_value = value;
+      return;
+    }
     if (!rex::cvar::SetFlagByName(name, value)) return;
     for (rex::cvar::FlagEntry& entry : rex::cvar::GetRegistry()) {
       if (entry.name != name) continue;
@@ -511,10 +520,45 @@ class Gow2App : public rex::ReXApp {
     SetLaunchDefault("gow2_gpu_wait_sleep_us", "100");
     SetLaunchDefault("gow2_gpu_wait_spin_us", "30");
     // The console's 720 lines, FXAA against jagged edges (graphics_system.cpp) and GSR to enlarge the picture.
-    SetLaunchDefault("present_effect", "sgsr");
-    SetLaunchDefault("gow2_render_scale", "100");
-    for (const auto& quality : rex::glue::graphics_quality::Settings())
-      SetLaunchDefault(quality.id.data(), rex::glue::graphics_quality::PresetValue(quality, "low"));
+    // GSR is Qualcomm's own filter: other chips start with the plain one and can still choose it.
+    const bool adreno = rex::glue::HasAdrenoGpu();
+    SetLaunchDefault("present_effect", adreno ? "sgsr" : "bilinear");
+    REXLOG_INFO("DISPLAY {} chip, image filter {}", adreno ? "Snapdragon" : "other",
+                rex::cvar::Query<std::string>("present_effect"));
+    const uint64_t memory_mb = rex::glue::start_preset::TotalMemoryMb();
+    const bool start_small = rex::glue::start_preset::StartsSmall(memory_mb, adreno);
+    SetLaunchDefault("vulkan_smaller_textures", rex::glue::start_preset::LittleMemory(memory_mb) ? "1" : "0");
+    SetLaunchDefault("gow2_render_scale", start_small ? "75" : "100");
+    if (start_small) SetLaunchDefault("gow2_widescreen", "off");  // 16:9 with black bars
+    REXLOG_INFO("DISPLAY memory {} MB, the picture starts at {}", memory_mb,
+                start_small ? "540p, 16:9" : "720p, full screen");
+    const std::string& start_preset = rex::glue::graphics_quality::PhoneDefaultPreset() =
+        rex::glue::start_preset::Choose(cache_root_, adreno);
+    REXLOG_INFO("DISPLAY graphics options start from {}", start_preset);
+    for (const auto& quality : rex::glue::graphics_quality::Settings()) {
+      // The phone's menu has no "auto" any more.
+      if (IsSetByPlayer(quality.id.data()) && rex::cvar::Query<std::string>(quality.id) == "auto")
+        rex::cvar::SetFlagByName(quality.id, rex::glue::graphics_quality::AndroidAutoValue(quality));
+      SetLaunchDefault(quality.id.data(),
+                       rex::glue::graphics_quality::PresetValue(
+                           quality, start_preset, true));
+    }
+    // One row for all shadow values now. Without both switches on the game draws none, which is that row's Off.
+    if (rex::cvar::GetFlagByName("gow2_gfx_light_environment_shadows") != "on" ||
+        rex::cvar::GetFlagByName("gow2_gfx_dynamic_shadows") != "on") {
+      for (const auto& quality : rex::glue::graphics_quality::Settings())
+        if (rex::glue::graphics_quality::IsShadowSetting(quality.id))
+          rex::cvar::SetFlagByName(quality.id, quality.low);
+    }
+    // The texture filter belongs to the presets. Lowest saves its own "off"; without that the filter stays on.
+    const std::string_view preset = rex::glue::graphics_quality::MatchingPreset(
+        [](std::string_view id) { return rex::cvar::GetFlagByName(id); }, true);
+    SetLaunchDefault("anisotropic_override",
+                     std::string(rex::glue::graphics_quality::PresetAnisotropy(
+                         preset.empty() || preset == "lowest" ? std::string_view(start_preset) : preset)));
+    // 1x left the menu; Off is the same picture.
+    if (rex::cvar::GetFlagByName("anisotropic_override") == "1")
+      rex::cvar::SetFlagByName("anisotropic_override", "0");
     SetLaunchDefault("gow2_skip_intro_movies", "true");
     const bool unlock_fps = rex::cvar::Query<bool>("gow2_unlock_fps");
     if (unlock_fps) SetLaunchDefault("present_android_frame_rate", "0");
@@ -673,6 +717,9 @@ class Gow2App : public rex::ReXApp {
     }
     game_data_root_ = paths.game_data_root;
     cache_root_ = paths.cache_root;
+#if defined(__ANDROID__)
+    rex::glue::SetShaderCacheDir(cache_root_);
+#endif
     options_paths_.config_path = paths.config_path;
   }
 
@@ -800,6 +847,7 @@ class Gow2App : public rex::ReXApp {
     rex::glue::InstallNativeMouseAim(window());
     rex::glue::InstallNativeKeys(window());
     rex::glue::InstallAudioVolume();
+    rex::glue::InstallScreenEffects();
     rex::glue::InstallFrameStats();
 #ifdef _WIN32
     WarnDumpIntoPack(rex::cvar::Query<std::string>("gow2_texture_pack"));
@@ -807,20 +855,29 @@ class Gow2App : public rex::ReXApp {
     rex::glue::InstallInputActivityWatch(window());
 #endif
   }
+#if defined(__ANDROID__)
+  void OnPreLaunchModule() override {
+    rex::glue::DeleteCompiledShadersAtStart();
+    if (rex::cvar::Query<bool>("store_shaders")) rex::glue::PrepareShaderList(game_data_root_, cache_root_);
+  }
+#endif
   void OnConfigureFonts(ImFontAtlas* atlas) override {
     rex::glue::options::MergeOverlayFontGlyphs(atlas);
     rex::glue::options::AddOptionsFonts(atlas);
   }
 
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    start_picture_ = rex::glue::CreateStartPicture(drawer);
     fps_counter_ = rex::glue::CreateFpsCounter(drawer);
 #if defined(__ANDROID__)
     touch_overlay_ = rex::glue::CreateTouchOverlay(drawer, touch_);
-    const bool touch_controls = touch_ != nullptr;
+    const bool touch_controls = rex::glue::HasTouchControls(touch_);
 #else
     const bool touch_controls = false;
 #endif
     options_overlay_ = rex::glue::options::CreateOptionsOverlay(drawer, options_paths_, touch_controls);
+    // The last one, so that it covers the others.
+    shader_screen_ = rex::glue::CreateShaderScreen(drawer);
   }
 
   static void CloseHostPortsBeforeExit() {
@@ -843,6 +900,8 @@ class Gow2App : public rex::ReXApp {
 #endif
     rex::glue::options::ClosePcOptionsForShutdown();
     CloseHostPortsBeforeExit();
+    shader_screen_.reset();
+    start_picture_.reset();
     options_overlay_.reset();
     fps_counter_.reset();
 #if defined(__ANDROID__)
@@ -919,6 +978,8 @@ class Gow2App : public rex::ReXApp {
   rex::glue::options::GamePaths options_paths_;
   std::unique_ptr<rex::ui::ImGuiDialog> options_overlay_;
   std::unique_ptr<rex::ui::ImGuiDialog> fps_counter_;
+  std::unique_ptr<rex::ui::ImGuiDialog> shader_screen_;
+  std::unique_ptr<rex::ui::ImGuiDialog> start_picture_;
   std::filesystem::path game_data_root_;
   std::filesystem::path cache_root_;
   std::filesystem::path voice_overrides_file_;

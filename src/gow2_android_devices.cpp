@@ -7,9 +7,11 @@
 
 #include <SDL3/SDL_system.h>
 #include <jni.h>
+#include <sys/system_properties.h>
 
 #include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -285,6 +287,16 @@ bool SetQuickPadEvents(bool on) {
   if (ClearJavaException(env)) done = false;
   env->PopLocalFrame(nullptr);
   return done;
+}
+
+bool HasAdrenoGpu() {
+  for (const char* name : {"ro.hardware.vulkan", "ro.hardware.egl", "ro.hardware", "ro.soc.manufacturer"}) {
+    char text[PROP_VALUE_MAX]{};
+    __system_property_get(name, text);
+    const std::string_view value(text);
+    if (value.starts_with("adreno") || value == "qcom" || value == "QTI" || value == "Qualcomm") return true;
+  }
+  return false;
 }
 
 bool TouchscreenPresent() {

@@ -330,7 +330,7 @@ network and the resolved host address. [V code]
 
 ### Android
 Use the same APK build, v0.1.2. Put a `gow2.toml` in
-`/sdcard/Android/data/io.github.mantst.gow2/files/` with these lines:
+`/sdcard/Android/data/io.github.mantst.g2native/files/` with these lines:
 ```
 net_link_active = true
 net_peers = "gow2.example.com"
@@ -340,7 +340,7 @@ gow2_coop_players = 4   # only for three or four players; every player sets the 
 Copy it over USB, or push it from Git Bash (without `MSYS_NO_PATHCONV=1`, Git Bash rewrites the
 `/sdcard/...` path):
 ```
-MSYS_NO_PATHCONV=1 adb push gow2.toml /sdcard/Android/data/io.github.mantst.gow2/files/gow2.toml
+MSYS_NO_PATHCONV=1 adb push gow2.toml /sdcard/Android/data/io.github.mantst.g2native/files/gow2.toml
 ```
 With patch 0011 the phone binds the game's port 1000 as 41000, as the PC does
 ([android/README.md](../android/README.md)). [V code]

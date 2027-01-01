@@ -32,8 +32,12 @@ struct ControlView;
 struct LookAngles;
 }
 
-// Null when gow2_touch is off, or auto without a touchscreen.
+// Null without a touchscreen when gow2_touch is auto. With gow2_touch off, a phone still gets the button that
+// opens Device Options, for a few seconds after a touch; elsewhere off is null.
 std::shared_ptr<TouchControls> CreateTouchControls(bool has_touchscreen);
+
+// Whether the buttons and sticks are on, not only the settings button.
+bool HasTouchControls(const std::shared_ptr<TouchControls>& touch);
 
 // Wraps config.input_factory: the input system it builds also gets the touch driver.
 void AddTouchDriver(rex::RuntimeConfig& config, std::shared_ptr<TouchControls> touch);
@@ -49,6 +53,8 @@ touch::LookAngles TakeTouchLook();
 void SetTouchDeadZone(bool needed);
 // One on-screen button; k turns the view's pixels into ImGui units.
 void DrawTouchButton(ImDrawList* list, const touch::ControlView& view, float k, float alpha);
+// The line around the selected button in the layout editor.
+void DrawTouchSelection(ImDrawList* list, const touch::ControlView& view, uint32_t colour);
 
 // Back, Start and the two stick clicks (XInput bits) held on real controllers, taken from the
 // controller events. Always 0 outside Android.

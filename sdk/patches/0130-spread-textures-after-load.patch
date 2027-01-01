@@ -1,0 +1,236 @@
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index 2700eb6b..2e81c94d 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -115,6 +115,11 @@ class TextureCache {
+   }
+ 
+   virtual void RequestTextures(uint32_t used_texture_mask);
++  // Whether RequestTextures would have to create a texture that has not been used yet.
++  bool NeedsNewTextures(uint32_t used_texture_mask) const;
++  // The time RequestTextures has spent creating and loading textures since the last ResetLoadTime.
++  int64_t load_time_us() const { return load_time_us_; }
++  void ResetLoadTime() { load_time_us_ = 0; }
+ 
+   // "ActiveTexture" means as of the latest RequestTextures call.
+ 
+@@ -698,6 +703,7 @@ class TextureCache {
+   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
+   // constants again and again.
+   uint32_t texture_bindings_in_sync_ = 0;
++  int64_t load_time_us_ = 0;
+ };
+ 
+ }  // namespace rex::graphics
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index a2743b27..c515ae74 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -629,7 +629,15 @@ class VulkanCommandProcessor : public CommandProcessor {
+   uint32_t last_presented_frame_draws_ = 0;
+   // When the loading screen started to be kept, 0 when it is not.
+   int64_t load_hold_start_us_ = 0;
++  uint32_t load_hold_frames_ = 0;
++  uint64_t load_hold_texture_waits_ = 0;
+   bool HoldFrameAfterLoad();
++  bool IsFirstSceneAfterLoad() const;
++  // When the last picture with only a few draws was shown, and whether that was a moment ago.
++  int64_t loading_picture_us_ = 0;
++  bool after_loading_picture_ = false;
++  // Draws of this frame left out to load their textures later (vulkan_async_texture_budget_ms).
++  uint32_t frame_texture_waits_ = 0;
+   // At the start, between the loading picture and the title, the game shows black frames: true for these, so that the
+   // loading picture stays (vulkan_startup_hold_ms). Only until the first scene.
+   bool HoldStartupPicture();
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index ee6534e4..7a90846e 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <chrono>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+@@ -813,6 +814,8 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+   COUNT_profile_set("gpu/texture_cache/request_textures_pending_range_count",
+                     uint32_t(pending_shared_memory_ranges.size()));
+ 
++  const auto load_start = pending_texture_loads.empty() ? std::chrono::steady_clock::time_point()
++                                                        : std::chrono::steady_clock::now();
+   bool batched_shared_memory_request_succeeded = true;
+   std::vector<std::pair<uint32_t, uint32_t>> pending_shared_memory_range_pairs;
+   if (!pending_shared_memory_ranges.empty()) {
+@@ -835,11 +838,49 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+       }
+     }
+   }
++  if (!pending_texture_loads.empty()) {
++    load_time_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - load_start)
++                         .count();
++  }
+   if (bindings_changed) {
+     UpdateTextureBindingsImpl(bindings_changed);
+   }
+ }
+ 
++bool TextureCache::NeedsNewTextures(uint32_t used_texture_mask) const {
++  const auto& regs = register_file();
++  uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
++  uint32_t index = 0;
++  while (rex::bit_scan_forward(textures_remaining, &index)) {
++    textures_remaining &= ~(UINT32_C(1) << index);
++    TextureKey key;
++    uint8_t swizzled_signs = 0;
++    BindingInfoFromFetchConstant(regs.GetTextureFetch(index), key, &swizzled_signs);
++    if (!key.is_valid) {
++      continue;
++    }
++    // Written by the GPU at a higher resolution - nothing to load from the guest memory.
++    const auto exists = [this](TextureKey wanted) {
++      if (textures_.find(wanted) != textures_.end()) {
++        return true;
++      }
++      wanted.scaled_resolve = 1;
++      return IsDrawResolutionScaled() && textures_.find(wanted) != textures_.end();
++    };
++    const bool separate = IsSignedVersionSeparateForFormat(key);
++    if ((!separate || texture_util::IsAnySignNotSigned(swizzled_signs)) && !exists(key)) {
++      return true;
++    }
++    if (separate && texture_util::IsAnySignSigned(swizzled_signs)) {
++      key.signed_separate = 1;
++      if (!exists(key)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
+ const char* TextureCache::TextureKey::GetLogDimensionName(xenos::DataDimension dimension) {
+   switch (dimension) {
+     case xenos::DataDimension::k1D:
+@@ -1176,7 +1217,10 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+   // Create the texture and add it to the map.
+   Texture* texture;
+   {
++    const auto create_start = std::chrono::steady_clock::now();
+     std::unique_ptr<Texture> new_texture = CreateTexture(key);
++    load_time_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - create_start)
++                         .count();
+     if (!new_texture) {
+       key.LogAction("Failed to create");
+       return nullptr;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 88ca0dbc..4bb085e1 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -90,6 +90,13 @@ REXCVAR_DEFINE_INT32(vulkan_async_load_hold_ms, REX_PHONE_DEFAULT(8000, 0), "GPU
+     .range(0, 30000)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_INT32(vulkan_async_texture_budget_ms, REX_PHONE_DEFAULT(20, 0), "GPU/Vulkan",
++                     "In the first pictures of a scene after a loading screen, once loading new textures has "
++                     "taken this long in a frame, leave the rest for the next frames and keep the loading "
++                     "screen meanwhile (vulkan_async_load_hold_ms), 0 - load all in one frame")
++    .range(0, 1000)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_BOOL(vulkan_async_skip_incomplete_frames, true, "GPU/Vulkan",
+                     "When async shader compilation is enabled, skip presenting frames that "
+                     "used placeholder pipelines to avoid visible flashing")
+@@ -3172,15 +3179,23 @@ int64_t SteadyNowUs() {
+ }
+ }  // namespace
+ 
++bool VulkanCommandProcessor::IsFirstSceneAfterLoad() const {
++  if (load_hold_start_us_) {
++    return SteadyNowUs() - load_hold_start_us_ < int64_t(REXCVAR_GET(vulkan_async_load_hold_ms)) * 1000;
++  }
++  return after_loading_picture_ && frame_draws_ >= 200;
++}
++
+ bool VulkanCommandProcessor::HoldFrameAfterLoad() {
+   const int64_t limit_us = int64_t(REXCVAR_GET(vulkan_async_load_hold_ms)) * 1000;
+   // A loading screen takes a few draws, the scene after it many times more. A new effect or a turn of
+   // the camera during play does not change the count that much, so it never waits here.
+-  if (limit_us <= 0 || frame_draws_ < 200 || last_presented_frame_draws_ >= frame_draws_ / 3) {
++  if (limit_us <= 0 || (!frame_texture_waits_ &&
++                        (frame_draws_ < 200 || last_presented_frame_draws_ >= frame_draws_ / 3))) {
+     return false;
+   }
+-  // A handful of missing draws is not worth waiting for.
+-  if (frame_missing_draws_ < std::max(frame_draws_ / 50, UINT32_C(4))) {
++  // A handful of missing draws is not worth waiting for, unless their textures are only being spread over frames.
++  if (!frame_texture_waits_ && frame_missing_draws_ < std::max(frame_draws_ / 50, UINT32_C(4))) {
+     return false;
+   }
+   const int64_t now_us = SteadyNowUs();
+@@ -3233,6 +3248,7 @@ bool VulkanCommandProcessor::HoldStartupPicture() {
+ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                        uint32_t frontbuffer_height) {
+   swap_translation_us_ = 0;
++  texture_cache_->ResetLoadTime();
+   upload_hoist::DrawBegin();
+   SCOPE_profile_cpu_f("gpu");
+   REX_ANDROID_GPU_STAT(UpdateAndroidFrameTrace());
+@@ -3266,8 +3282,14 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+                                             REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+                                             frame_used_async_placeholder_pipeline_;
+   const bool hold_after_load = skip_present_due_async_placeholder && HoldFrameAfterLoad();
+-  if (!hold_after_load) {
++  if (hold_after_load) {
++    ++load_hold_frames_;
++    load_hold_texture_waits_ += frame_texture_waits_;
++  } else if (load_hold_start_us_) {
++    REXGPU_INFO("LOADHOLD kept the loading screen for {} frames, {} ms, {} draws waited for textures",
++                load_hold_frames_, (SteadyNowUs() - load_hold_start_us_) / 1000, load_hold_texture_waits_);
+     load_hold_start_us_ = 0;
++    load_hold_frames_ = load_hold_texture_waits_ = 0;
+   }
+   ui::SetLoadingHeld(hold_after_load);
+   const int32_t max_held_frames = REXCVAR_GET(vulkan_async_max_held_frames);
+@@ -3292,6 +3314,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+     return;
+   }
+   last_presented_frame_draws_ = frame_draws_;
++  // The loading picture and videos take one or a few draws. The scene does not always follow at once.
++  constexpr uint32_t kLoadingPictureDraws = 20;
++  constexpr int64_t kAfterLoadingPictureUs = 3000000;
++  if (frame_draws_ < kLoadingPictureDraws) {
++    loading_picture_us_ = SteadyNowUs();
++  }
++  after_loading_picture_ = loading_picture_us_ && SteadyNowUs() - loading_picture_us_ < kAfterLoadingPictureUs;
+ 
+   SwapPostEffect swap_post_effect = GetActualSwapPostEffect();
+ 
+@@ -5043,6 +5072,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   REX_ANDROID_GPU_STAT(const uint64_t uploaded_before_textures =
+                            android_gpu_stats_.shared_memory_upload_bytes);
+   frame_textured_draws_ += used_texture_mask != 0;
++  const int64_t texture_budget_us = int64_t(REXCVAR_GET(vulkan_async_texture_budget_ms)) * 1000;
++  const bool spread_textures = texture_budget_us > 0 && used_texture_mask && memexport_ranges_.empty() &&
++                               REXCVAR_GET(async_shader_compilation) &&
++                               REXCVAR_GET(vulkan_async_skip_incomplete_frames) && IsFirstSceneAfterLoad();
++  if (spread_textures && texture_cache_->load_time_us() >= texture_budget_us &&
++      texture_cache_->NeedsNewTextures(used_texture_mask)) {
++    frame_used_async_placeholder_pipeline_ = true;
++    ++frame_missing_draws_;
++    ++frame_texture_waits_;
++    REX_ANDROID_GPU_STAT(++android_gpu_stats_.draws_skipped_pending);
++    return true;
++  }
+   texture_cache_->RequestTextures(used_texture_mask);
+   REX_ANDROID_GPU_STAT(android_gpu_stats_.upload_bytes_texture +=
+                        android_gpu_stats_.shared_memory_upload_bytes - uploaded_before_textures);
+@@ -7070,6 +7111,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     frame_draws_ = 0;
+     frame_missing_draws_ = 0;
+     frame_textured_draws_ = 0;
++    frame_texture_waits_ = 0;
+ 
+     // Reset bindings that depend on transient data.
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));

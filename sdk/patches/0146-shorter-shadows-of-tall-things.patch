@@ -1,0 +1,166 @@
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index d3e6cf5..4a00c2e 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -202,6 +202,9 @@ REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_max_darkening, 0.48, "GPU/Vulkan", "The mos
+ REXCVAR_DEFINE_DOUBLE(vulkan_host_contact_strength, 1.0, "GPU/Vulkan",
+                       "Strength of the shadows Low and Medium, 1 is normal");
+ REXCVAR_DEFINE_DOUBLE(vulkan_host_contact_reach, 1.0, "GPU/Vulkan", "How far the same reach, 1 is normal");
++REXCVAR_DEFINE_DOUBLE(vulkan_host_far_shadow_size, 80.0, "GPU/Vulkan",
++                      "Shadows High: figures get the shadow of Medium where the game's own one has faded out; radius of "
++                      "a figure in the game's units, smaller starts nearer");
+ REXCVAR_DEFINE_BOOL(vulkan_host_ao_debug, false, "GPU/Vulkan", "Show the ambient occlusion alone, without the scene");
+ REXCVAR_DEFINE_INT32(vulkan_direct_draw, REX_PHONE_DEFAULT(1, 0), "GPU/Vulkan",
+                      "Add one invisible geometry shader draw to each pass, which makes Adreno drivers "
+diff --git a/src/graphics/vulkan/host_ao.h b/src/graphics/vulkan/host_ao.h
+index f48509c..355d4dd 100644
+--- a/src/graphics/vulkan/host_ao.h
++++ b/src/graphics/vulkan/host_ao.h
+@@ -29,6 +29,8 @@ struct Settings {
+   // Of the contact shadows, 1 is normal.
+   float contact_strength = 1.0f;
+   float contact_reach = 1.0f;
++  // Shadows High: radius of a figure as the game takes it; decides from where on its own shadow has faded out.
++  float figure_radius = 80.0f;
+ 
+   // Fade the effect out on distant surfaces.
+   float fade_start = 1200.0f;
+@@ -87,7 +89,7 @@ struct alignas(16) Constants {
+   float light_x;
+   float light_y;
+   float light_z;
+-  float reserved_3;
++  float figure_radius;
+ };
+ 
+ static_assert(std::is_standard_layout_v<Constants>);
+@@ -226,8 +228,8 @@ inline bool MakeConstants(const Matrix& matrix,
+     return false;
+   }
+ 
+-  // One fixed high light for all of the world, 37 degrees off straight up.
+-  constexpr float kLight[3] = {0.48f, 0.36f, 0.80f};
++  // One fixed high light for all of the world, 24 degrees off straight up.
++  constexpr float kLight[3] = {0.32f, 0.24f, 0.9165f};
+   out = {
+       width, height, pitch, endian,
+ 
+@@ -259,7 +261,7 @@ inline bool MakeConstants(const Matrix& matrix,
+       (kLight[0] * matrix.m[0][0] + kLight[1] * matrix.m[1][0] + kLight[2] * matrix.m[2][0]) / p.p00,
+       -(kLight[0] * matrix.m[0][1] + kLight[1] * matrix.m[1][1] + kLight[2] * matrix.m[2][1]) / p.p11,
+       kLight[0] * matrix.m[0][3] + kLight[1] * matrix.m[1][3] + kLight[2] * matrix.m[2][3],
+-      0.0f,
++      settings.figure_radius,
+   };
+   return true;
+ }
+diff --git a/src/graphics/vulkan/host_ao_shaders.h b/src/graphics/vulkan/host_ao_shaders.h
+index 65413f6..82a8593 100644
+--- a/src/graphics/vulkan/host_ao_shaders.h
++++ b/src/graphics/vulkan/host_ao_shaders.h
+@@ -368,7 +368,13 @@ void main() {
+     const int probes = 12;
+     float span = 60.0;
+     const float strength = 0.65;
++#if CONTACT_LEVEL == 2
+     reach = 1.0 - smoothstep(650.0, 1350.0, z);
++#else
++    // Shadows High: only where the game leaves its own ones out. It makes none for a figure of 64 shadow pixels or
++    // less and a full one from 128, at 1.27 shadow pixels for one of the picture.
++    reach = (1.0 - clamp((pc.light.w * q / invFocal.y * 1.27 - 64.0) / 64.0, 0.0, 1.0)) * (1.0 - smoothstep(1700.0, 2350.0, z));
++#endif
+ #endif
+     span *= pc.filtering.w;
+     float coverage = 0.0;
+@@ -376,7 +382,7 @@ void main() {
+     // From above the sides of things are out of sight: their tops have to count, and they may lie in any direction.
+     float steep = smoothstep(0.45, 0.9, -pc.up.z);
+     float low = mix(16.0, 110.0, steep), high = mix(28.0, 150.0, steep);
+-#if CONTACT_LEVEL == 2
++#if CONTACT_LEVEL >= 2
+     // The shadow of the whole body: walk from the ground towards one high light, and look whether something seen in
+     // the picture stands in the way. Wider steps to the side further up, so that the shadow gets softer with height.
+     if (ground * reach > 0.0) {
+@@ -390,13 +396,30 @@ void main() {
+             vec3 at = start + pc.light.xyz * t + side * (fract(shift * 7.0 + float(j) * 0.618034) - 0.5) * (5.0 + 0.13 * t);
+             if (at.z < 1.0) break;
+             ivec2 pos = ivec2(at.xy / (at.z * invFocal) + 0.5 * vec2(pc.image.xy));
+-            if (any(lessThan(pos, ivec2(0))) || any(greaterThanEqual(pos, ivec2(pc.image.xy)))) break;
++            // Past the edge of the picture: take it that what stands at the edge goes on for a while.
++            ivec2 inside = clamp(pos, ivec2(0), ivec2(pc.image.xy) - 1);
++            float past = length(vec2(pos - inside)) / float(pc.image.y);
++            if (past > 0.45) break;
++            pos = inside;
+             float oq = texelFetch(halfDepth, pos / 2, 0).r;
+             if (oq <= 0.0) continue;
+             float front = at.z - 1.0 / oq;
++            if (front < 1.0 || front > thick) continue;
++            // Nothing small on the ground throws a shadow (papers, wires, rubble): what is hit has to reach knee height,
++            // either here or right above.
++            vec3 hit = vec3((vec2(pos) + 0.5 - 0.5 * vec2(pc.image.xy)) * invFocal, 1.0) / oq;
++            float height = dot(hit - start, pc.up.xyz), tall = smoothstep(20.0, 26.0, height);
++            if (tall < 1.0) {
++                vec3 over = hit + pc.up.xyz * (26.0 - height);
++                ivec2 above = ivec2(over.xy / (over.z * invFocal) + 0.5 * vec2(pc.image.xy));
++                if (over.z < 1.0 || any(lessThan(above, ivec2(0))) || any(greaterThanEqual(above, ivec2(pc.image.xy)))) continue;
++                float aq = texelFetch(halfDepth, above / 2, 0).r;
++                float gap = aq > 0.0 ? over.z - 1.0 / aq : -1e6;
++                tall = max(tall, smoothstep(-14.0, -8.0, gap) * (1.0 - smoothstep(0.8 * thick, thick, gap)));
++            }
+             // Ends softly towards the head instead of a cut.
+-            coverage = max(coverage, smoothstep(1.0, 4.0, front) * (1.0 - smoothstep(0.8 * thick, thick, front))
+-                                   * (1.0 - 0.45 * a));
++            coverage = max(coverage, tall * smoothstep(1.0, 4.0, front) * (1.0 - smoothstep(0.8 * thick, thick, front))
++                                   * (1.0 - 0.45 * a) * (1.0 - smoothstep(0.25, 0.45, past)));
+         }
+     }
+ #else
+@@ -447,7 +470,7 @@ void main() {
+             if (max(q1, q2) * (z - 30.0) < 1.0) flatness = 1.0 - smoothstep(2.0, 6.0, abs(2.0 * q1 - q2 - q) * z * z);
+         }
+     }
+-#if CONTACT_LEVEL == 2
++#if CONTACT_LEVEL >= 2
+     // The picture below may be the thing that casts the shadow: ground that goes on above is as good.
+     if (coverage > 0.0 && flatness < 1.0) {
+         int d = 2 * int(clamp(4.0 * q / invFocal.y, 3.0, 14.0));
+@@ -459,12 +482,15 @@ void main() {
+ #endif
+     // The strength is what the screen shows: the scene is still in linear light here, where the same share of the
+     // light taken away looks much weaker (75 % looks like 47 %).
+-#if CONTACT_LEVEL == 2
++#if CONTACT_LEVEL >= 2
+     float spot = min(coverage * strength * pc.filtering.z, 0.70);
+ #else
+     float spot = min((1.0 - exp(-16.0 * coverage / float(max(probes - unseen, 3)))) * strength * pc.filtering.z, 0.70);
+ #endif
+-    float contact = (1.0 - pow(1.0 - spot, 2.2)) * ground * reach * fade * flatness;
++    float contact = (1.0 - pow(1.0 - spot, 2.2)) * ground * reach * flatness;
++#if CONTACT_LEVEL != 3
++    contact *= fade;
++#endif
+     // With a limit of its own: the one of the ambient occlusion is too low for a shadow.
+     darkness = min(0.93, darkness + (1.0 - darkness) * contact);
+ #endif
+diff --git a/src/graphics/vulkan/host_ao_vulkan.inc b/src/graphics/vulkan/host_ao_vulkan.inc
+index 60254c8..05a140c 100644
+--- a/src/graphics/vulkan/host_ao_vulkan.inc
++++ b/src/graphics/vulkan/host_ao_vulkan.inc
+@@ -49,6 +49,7 @@ host_ao::Settings GetHostAoSettings() {
+   settings.max_darkening = float(REXCVAR_GET(vulkan_host_ao_max_darkening));
+   settings.contact_strength = float(std::clamp(REXCVAR_GET(vulkan_host_contact_strength), 0.0, 2.0));
+   settings.contact_reach = float(std::clamp(REXCVAR_GET(vulkan_host_contact_reach), 0.25, 2.0));
++  settings.figure_radius = float(std::clamp(REXCVAR_GET(vulkan_host_far_shadow_size), 0.0, 1000.0));
+   settings.samples = REXCVAR_GET(vulkan_host_ao_samples) >= 12 ? 12 : 8;
+   return settings;
+ }
+@@ -113,6 +114,9 @@ bool VulkanCommandProcessor::InitializeHostAo() {
+       ao.medium = true;
+       defines += "#define CONTACT_ONLY\n";
+     }
++    // High: only figures too far away for a shadow of the game, and only along with the ambient occlusion.
++    if (defines.empty() && quality != "off" && (density == "1.27324" || density == "auto"))
++      defines = "#define CONTACT_LEVEL 3\n";
+   }
+ #endif
+   if (ao.medium) defines += "#define GOW2_MEDIUM\n";

@@ -1,0 +1,226 @@
+diff --git a/include/rex/graphics/vulkan/pipeline_cache.h b/include/rex/graphics/vulkan/pipeline_cache.h
+index 43b62b8..125995e 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache.h
++++ b/include/rex/graphics/vulkan/pipeline_cache.h
+@@ -14,6 +14,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstddef>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
+@@ -534,6 +535,8 @@ class VulkanPipelineCache {
+     PipelineDescription description;
+   };
+   std::vector<StateDescriptionCacheEntry> state_description_cache_;
++  // Submission index for pipelines queued before the command processor assigns one.
++  static constexpr uint64_t kDeferredDestroySubmissionPending = UINT64_MAX;
+   // <Submission index, pipeline>.
+   std::deque<std::pair<uint64_t, VkPipeline>> deferred_destroy_pipelines_;
+   std::mutex deferred_destroy_lock_;
+diff --git a/include/rex/graphics/vulkan/pipeline_cache_file.h b/include/rex/graphics/vulkan/pipeline_cache_file.h
+index 9451b85..fdd137a 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache_file.h
++++ b/include/rex/graphics/vulkan/pipeline_cache_file.h
+@@ -3,6 +3,7 @@
+ // header naming the device and driver, then the VkPipelineCache data. Pure, for host unit tests.
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -104,17 +105,25 @@ inline void WriteLittleEndian(uint8_t* destination, T value) {
+ 
+ inline uint64_t HashData(const uint8_t* data, size_t size) { return XXH3_64bits(data, size); }
+ 
++inline std::array<uint8_t, kHeaderSize> MakeHeader(const DeviceIdentity& device, size_t size,
++                                                   uint64_t data_hash) {
++  std::array<uint8_t, kHeaderSize> header;
++  WriteLittleEndian(header.data(), kMagic);
++  WriteLittleEndian(header.data() + 4, kVersion);
++  WriteLittleEndian(header.data() + 8, device.vendor_id);
++  WriteLittleEndian(header.data() + 12, device.device_id);
++  WriteLittleEndian(header.data() + 16, device.driver_version);
++  WriteLittleEndian(header.data() + 20, device.shader_version);
++  std::memcpy(header.data() + 24, device.pipeline_cache_uuid, 16);
++  WriteLittleEndian(header.data() + 40, uint64_t(size));
++  WriteLittleEndian(header.data() + 48, data_hash);
++  return header;
++}
++
+ inline std::vector<uint8_t> Wrap(const DeviceIdentity& device, const uint8_t* data, size_t size) {
++  const auto header = MakeHeader(device, size, HashData(data, size));
+   std::vector<uint8_t> file(kHeaderSize + size);
+-  WriteLittleEndian(file.data(), kMagic);
+-  WriteLittleEndian(file.data() + 4, kVersion);
+-  WriteLittleEndian(file.data() + 8, device.vendor_id);
+-  WriteLittleEndian(file.data() + 12, device.device_id);
+-  WriteLittleEndian(file.data() + 16, device.driver_version);
+-  WriteLittleEndian(file.data() + 20, device.shader_version);
+-  std::memcpy(file.data() + 24, device.pipeline_cache_uuid, 16);
+-  WriteLittleEndian(file.data() + 40, uint64_t(size));
+-  WriteLittleEndian(file.data() + 48, HashData(data, size));
++  std::memcpy(file.data(), header.data(), header.size());
+   if (size) {
+     std::memcpy(file.data() + kHeaderSize, data, size);
+   }
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index c4bf0ec..b9f1514 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -272,40 +272,56 @@ std::vector<uint8_t> ReadAndroidPipelineCacheFile(const std::filesystem::path& p
+ bool GetAndroidPipelineCacheData(const ui::vulkan::VulkanDevice& device, VkPipelineCache cache,
+                                  std::vector<uint8_t>& data) {
+   const auto& dfn = device.functions();
+-  for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+-    size_t size = 0;
+-    VkResult result = dfn.vkGetPipelineCacheData(device.device(), cache, &size, nullptr);
+-    if (result == VK_INCOMPLETE) {
+-      continue;
+-    }
+-    if (result != VK_SUCCESS) {
+-      REXGPU_WARN("VulkanPipelineCache: pipeline cache size query failed ({})", int32_t(result));
+-      return false;
+-    }
+-    data.resize(size);
+-    result = dfn.vkGetPipelineCacheData(device.device(), cache, &size, data.data());
+-    if (result == VK_INCOMPLETE) {
+-      continue;
+-    }
+-    if (result != VK_SUCCESS) {
+-      REXGPU_WARN("VulkanPipelineCache: pipeline cache data query failed ({})", int32_t(result));
+-      return false;
++  size_t size = 0;
++  try {
++    for (uint32_t attempt = 0; attempt < 3; ++attempt) {
++      size = 0;
++      VkResult result = dfn.vkGetPipelineCacheData(device.device(), cache, &size, nullptr);
++      if (result == VK_INCOMPLETE) {
++        continue;
++      }
++      if (result != VK_SUCCESS) {
++        REXGPU_WARN("VulkanPipelineCache: pipeline cache size query failed ({})", int32_t(result));
++        return false;
++      }
++      data.resize(size);
++      result = dfn.vkGetPipelineCacheData(device.device(), cache, &size, data.data());
++      if (result == VK_INCOMPLETE) {
++        continue;
++      }
++      if (result != VK_SUCCESS) {
++        REXGPU_WARN("VulkanPipelineCache: pipeline cache data query failed ({})", int32_t(result));
++        return false;
++      }
++      data.resize(size);
++      return true;
+     }
+-    data.resize(size);
+-    return true;
++  } catch (const std::bad_alloc&) {
++    std::vector<uint8_t>().swap(data);
++    REXGPU_WARN("VulkanPipelineCache: out of memory allocating {} bytes for pipeline cache save",
++                size);
++    return false;
+   }
+   REXGPU_WARN("VulkanPipelineCache: pipeline cache data remained incomplete after 3 attempts");
+   return false;
+ }
+ 
+-bool WriteAndroidPipelineCacheFile(const std::filesystem::path& path,
+-                                   const std::vector<uint8_t>& data) {
++bool WriteAndroidPipelineCacheFile(
++    const std::filesystem::path& path,
++    const std::array<uint8_t, pipeline_cache_file::kHeaderSize>& header,
++    const std::vector<uint8_t>& data) {
+   std::filesystem::path temporary_path = path;
+   temporary_path += ".tmp";
+   FILE* file = rex::filesystem::OpenFile(temporary_path, "wb");
+   bool written = false;
+   if (file) {
+-    written = fwrite(data.data(), 1, data.size(), file) == data.size();
++    written = fwrite(header.data(), 1, header.size(), file) == header.size();
++    if (written && !data.empty()) {
++      written = fwrite(data.data(), 1, data.size(), file) == data.size();
++    }
++    if (written && fflush(file) != 0) {
++      written = false;
++    }
+     if (fclose(file) != 0) {
+       written = false;
+     }
+@@ -809,17 +825,20 @@ void VulkanPipelineCache::SaveAndroidPipelineCache() {
+   if (!GetAndroidPipelineCacheData(*command_processor_.GetVulkanDevice(), cache, data)) {
+     return;
+   }
+-  const uint64_t hash = pipeline_cache_file::HashData(data.data(), data.size());
++  const size_t data_size = data.size();
++  const uint64_t hash = pipeline_cache_file::HashData(data.data(), data_size);
+   if (hash == android_pipeline_cache_saved_hash_) {
+     return;
+   }
+-  const auto wrapped = pipeline_cache_file::Wrap(GetAndroidDeviceIdentity(), data.data(), data.size());
+-  if (!WriteAndroidPipelineCacheFile(android_pipeline_cache_path_, wrapped)) {
++  const auto header = pipeline_cache_file::MakeHeader(GetAndroidDeviceIdentity(), data_size, hash);
++  const bool saved = WriteAndroidPipelineCacheFile(android_pipeline_cache_path_, header, data);
++  std::vector<uint8_t>().swap(data);
++  if (!saved) {
+     return;
+   }
+   android_pipeline_cache_saved_hash_ = hash;
+-  REXGPU_INFO("VulkanPipelineCache: saved {} bytes of driver pipeline cache in {} ms to {}", data.size(),
+-              (PipelineCacheNowNs() - save_start_ns) / 1000000,
++  REXGPU_INFO("VulkanPipelineCache: saved {} bytes of driver pipeline cache in {} ms to {}",
++              data_size, (PipelineCacheNowNs() - save_start_ns) / 1000000,
+               rex::path_to_utf8(android_pipeline_cache_path_));
+ }
+ #endif
+@@ -4385,8 +4404,9 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
+     creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
+     if (was_placeholder && old_pipeline != VK_NULL_HANDLE) {
+       std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
+-      deferred_destroy_pipelines_.emplace_back(command_processor_.GetCurrentSubmission(),
+-                                               old_pipeline);
++      // Workers must not read the command processor's submission index; ProcessDeferredPipelineDestructions
++      // assigns the current submission on the command processor thread.
++      deferred_destroy_pipelines_.emplace_back(kDeferredDestroySubmissionPending, old_pipeline);
+     }
+   }
+ 
+@@ -4596,22 +4616,31 @@ bool VulkanPipelineCache::ReturnPendingPipeline(
+ 
+ void VulkanPipelineCache::ProcessDeferredPipelineDestructions(bool force_all) {
+   std::vector<VkPipeline> pipelines_to_destroy;
+-  uint64_t completed_submission = command_processor_.GetCompletedSubmission();
++  const uint64_t current_submission = force_all ? 0 : command_processor_.GetCurrentSubmission();
++  const uint64_t completed_submission = force_all ? 0 : command_processor_.GetCompletedSubmission();
+   {
+     std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
+     if (deferred_destroy_pipelines_.empty()) {
+       return;
+     }
++    if (!force_all) {
++      // Newly queued entries sit at the back with kDeferredDestroySubmissionPending; stamping them
++      // with the current submission keeps the deque sorted by submission index.
++      for (auto it = deferred_destroy_pipelines_.rbegin();
++           it != deferred_destroy_pipelines_.rend() &&
++           it->first == kDeferredDestroySubmissionPending;
++           ++it) {
++        it->first = current_submission;
++      }
++    }
+     auto it = deferred_destroy_pipelines_.begin();
+     while (it != deferred_destroy_pipelines_.end()) {
+       if (force_all || it->first <= completed_submission) {
+         pipelines_to_destroy.push_back(it->second);
+         it = deferred_destroy_pipelines_.erase(it);
+-      } else if (!force_all) {
++      } else {
+         // The queue is sorted by submission index.
+         break;
+-      } else {
+-        ++it;
+       }
+     }
+   }

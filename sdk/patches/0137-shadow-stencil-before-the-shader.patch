@@ -1,0 +1,189 @@
+diff --git a/include/rex/graphics/vulkan/pipeline_cache.h b/include/rex/graphics/vulkan/pipeline_cache.h
+index cde36ee..b8bd37c 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache.h
++++ b/include/rex/graphics/vulkan/pipeline_cache.h
+@@ -91,7 +91,7 @@ class VulkanPipelineCache {
+       uint32_t interpolator_mask, bool ps_param_gen_used) const;
+   SpirvShaderTranslator::Modification GetCurrentPixelShaderModification(
+       const Shader& shader, uint32_t interpolator_mask, uint32_t param_gen_pos,
+-      reg::RB_DEPTHCONTROL normalized_depth_control) const;
++      reg::RB_DEPTHCONTROL normalized_depth_control, bool early_stencil = false) const;
+ 
+   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
+                                VulkanShader::VulkanTranslation* pixel_shader);
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 463c402..ad7279f 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -18,6 +18,7 @@
+ #include <iterator>
+ #include <map>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <tuple>
+@@ -211,6 +212,16 @@ REXCVAR_DEFINE_BOOL(vulkan_stencil_zero_areas, REX_PHONE_DEFAULT(true, false), "
+                     "With 16 in vulkan_stencil_light_mode: follow which area of the stencil may hold more than 0 "
+                     "through the draws and clears of each frame, so lights stay without the test when shadows use it")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_BOOL(vulkan_shadow_early_stencil, REX_PHONE_DEFAULT(true, false), "GPU/Vulkan",
++                    "Object shadows: test the stencil before the shader of the draw that darkens the picture, even "
++                    "with 4 in vulkan_stencil_light_mode, so it runs only where a shadow can be")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_INT32(vulkan_shadow_probe, 0, "GPU/Vulkan",
++                     "Diagnostic, wrong picture: leave out pixels of object shadows, 1 - the projection, 2 - and the "
++                     "casters' own mask, 3 - and the volume, 4 - as 3 with one vertex per draw; 5 - right picture, but "
++                     "one more render pass per shadow")
++    .range(0, 5)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ REXCVAR_DEFINE_INT32(vulkan_stencil_trace, 0, "GPU/Vulkan",
+                      "Each new value logs one frame of what the draws do to the depth buffer and the stencil "
+                      "(STENCILTRACE lines)")
+@@ -281,6 +292,32 @@ namespace {
+ 
+ uint32_t guest_pass_draws = 0;
+ 
++// The steps of an object shadow in the scene's pass, known by their stencil use: the volume (both sides, no color)
++// marks where the shadow can be, the casters' meshes take themselves out, one draw darkens what is left.
++enum class ShadowStep { kNone, kVolume, kCasters, kProjection };
++struct ShadowProbe {
++  uint64_t frame = UINT64_MAX;
++  int32_t mode = 0;
++  bool in_shadow = false;
++  uint32_t draws = 0;
++  uint64_t steps[4] = {};
++  uint64_t splits = 0, early = 0;
++  std::chrono::steady_clock::time_point start;
++};
++ShadowProbe shadow_probe;
++
++ShadowStep GetShadowStep(reg::RB_DEPTHCONTROL depth, uint32_t stencil_ref, bool writes_color) {
++  const bool not_zero = depth.stencil_enable && depth.stencilfunc == xenos::CompareFunction::kNotEqual && !stencil_ref;
++  if (!writes_color && depth.stencil_enable && depth.backface_enable && depth.z_enable && !depth.z_write_enable &&
++      depth.stencilfunc == xenos::CompareFunction::kAlways) {
++    return ShadowStep::kVolume;
++  }
++  if (shadow_probe.in_shadow && not_zero && !depth.z_write_enable) {
++    return writes_color ? ShadowStep::kProjection : ShadowStep::kCasters;
++  }
++  return ShadowStep::kNone;
++}
++
+ // Descriptor sets that a pipeline layout change made incompatible while they were still bound.
+ uint32_t disturbed_descriptor_sets = 0;
+ 
+@@ -5184,6 +5221,39 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     }
+   }
+ 
++  const uint32_t stencil_ref = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK).stencilref;
++  if (shadow_probe.frame != frame_current_) {
++    shadow_probe.frame = frame_current_;
++    shadow_probe.mode = REXCVAR_GET(vulkan_shadow_probe);
++    shadow_probe.in_shadow = false;
++    const auto now = std::chrono::steady_clock::now();
++    if (now - shadow_probe.start >= std::chrono::seconds(5)) {
++      if (shadow_probe.start != std::chrono::steady_clock::time_point{} && REXCVAR_GET(vulkan_android_pass_timing)) {
++        REXGPU_INFO("SHADOWSTEPS in 5 s: volumes {} casters {} projections {} splits {} early {}",
++                    shadow_probe.steps[1], shadow_probe.steps[2], shadow_probe.steps[3], shadow_probe.splits,
++                    shadow_probe.early);
++      }
++      shadow_probe = {.frame = frame_current_, .mode = shadow_probe.mode, .start = now};
++    }
++  }
++  const ShadowStep shadow_step =
++      GetShadowStep(normalized_depth_control, stencil_ref,
++                    pixel_shader && draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets()));
++  if (shadow_step == ShadowStep::kVolume) {
++    if (!shadow_probe.in_shadow) shadow_probe.draws = 0;
++    shadow_probe.in_shadow = true;
++  } else if (shadow_step == ShadowStep::kNone) {
++    shadow_probe.in_shadow = false;
++  }
++  ++shadow_probe.steps[size_t(shadow_step)];
++  const bool early_stencil = shadow_step == ShadowStep::kProjection && !normalized_depth_control.z_enable &&
++                             !normalized_depth_control.backface_enable &&
++                             IsStencilOnlyTested(normalized_depth_control, draw_util::IsPrimitivePolygonal(regs)) &&
++                             REXCVAR_GET(vulkan_shadow_early_stencil);
++  shadow_probe.early += early_stencil;
++  // One such draw follows each volume; anything after it is not known to be a shadow.
++  if (shadow_step == ShadowStep::kProjection) shadow_probe.in_shadow = false;
++
+   uint32_t ps_param_gen_pos = UINT32_MAX;
+   uint32_t interpolator_mask =
+       pixel_shader ? (vertex_shader->writes_interpolators() &
+@@ -5288,8 +5358,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+         ps_param_gen_pos != UINT32_MAX);
+     pixel_shader_modification = pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
+                                                    *pixel_shader, interpolator_mask,
+-                                                   ps_param_gen_pos, normalized_depth_control)
++                                                   ps_param_gen_pos, normalized_depth_control, early_stencil)
+                                              : SpirvShaderTranslator::Modification(0);
++    if (early_stencil) {
++      static std::set<uint64_t> logged;
++      if (logged.insert(pixel_shader->ucode_data_hash()).second) {
++        REXGPU_INFO("SHADOWEARLY vs {:016X} ps {:016X} depth mode {} kills pixels {} blend {:08X}",
++                    vertex_shader->ucode_data_hash(), pixel_shader->ucode_data_hash(),
++                    uint32_t(pixel_shader_modification.pixel.depth_stencil_mode), pixel_shader->kills_pixels(),
++                    regs.Get<uint32_t>(XE_GPU_REG_RB_BLENDCONTROL0));
++      }
++    }
+ 
+     // Translate the shaders now to obtain the sampler bindings.
+     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
+@@ -5781,6 +5860,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     previous_stencil_only_tested = stencil_only_tested;
+   }
+ 
++  // Two draws on each side, so both passes get the invisible draw.
++  if (shadow_step != ShadowStep::kNone && ++shadow_probe.draws == 3 && shadow_step == ShadowStep::kCasters &&
++      shadow_probe.mode == 5 && in_render_pass_) {
++    EndRenderPass();
++    ++shadow_probe.splits;
++  }
++
+   // After all commands that may dispatch, copy or insert barriers, submit
+   // the barriers (may end the render pass), and (re)enter the render pass
+   // before drawing.
+@@ -5848,7 +5934,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       }
+     };
+     for (int i = 0; i < pad && i < 64; ++i) emit(1);
+-    emit(primitive_processing_result.host_draw_vertex_count);
++    const bool probed = (shadow_probe.mode >= 1 && shadow_step == ShadowStep::kProjection) ||
++                        (shadow_probe.mode >= 2 && shadow_step == ShadowStep::kCasters) ||
++                        (shadow_probe.mode >= 3 && shadow_step == ShadowStep::kVolume);
++    if (probed && shadow_probe.mode <= 4) {
++      const VkRect2D one_pixel = {{0, 0}, {1, 1}};
++      deferred_command_buffer_.CmdVkSetScissor(0, 1, &one_pixel);
++      emit(shadow_probe.mode == 4 ? 1 : primitive_processing_result.host_draw_vertex_count);
++      deferred_command_buffer_.CmdVkSetScissor(0, 1, &dynamic_scissor_);
++    } else {
++      emit(primitive_processing_result.host_draw_vertex_count);
++    }
+     for (int i = 0; i > pad && i > -64; --i) emit(1);
+   };
+ 
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 4b6a0eb..7bcfda6 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -1460,7 +1460,7 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentVertexShaderM
+ 
+ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderModification(
+     const Shader& shader, uint32_t interpolator_mask, uint32_t param_gen_pos,
+-    reg::RB_DEPTHCONTROL normalized_depth_control) const {
++    reg::RB_DEPTHCONTROL normalized_depth_control, bool early_stencil) const {
+   assert_true(shader.type() == xenos::ShaderType::kPixel);
+   assert_true(shader.is_ucode_analyzed());
+   const auto& regs = register_file_;
+@@ -1504,7 +1504,7 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
+       } else {
+         modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
+       }
+-      if ((REXCVAR_GET(vulkan_stencil_light_mode) & 4) && normalized_depth_control.stencil_enable &&
++      if (!early_stencil && (REXCVAR_GET(vulkan_stencil_light_mode) & 4) && normalized_depth_control.stencil_enable &&
+           !normalized_depth_control.z_write_enable && !shader.writes_depth()) {
+         modification.pixel.depth_stencil_mode = DepthStencilMode::kLateDepth;
+       }

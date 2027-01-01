@@ -67,10 +67,14 @@ public final class UpdateChecker {
             return null;
         }
         String pageUrl = prefs.getString(KEY_PAGE_URL, null);
-        if (pageUrl == null || pageUrl.isEmpty()) {
+        if (!UpdateInfo.isTrustedUrl(pageUrl)) {
             return null;
         }
-        UpdateInfo stored = new UpdateInfo(tag, pageUrl, prefs.getString(KEY_APK_URL, null));
+        String apkUrl = prefs.getString(KEY_APK_URL, null);
+        if (!UpdateInfo.isTrustedUrl(apkUrl)) {
+            apkUrl = null;
+        }
+        UpdateInfo stored = new UpdateInfo(tag, pageUrl, apkUrl);
         return stored.isUpdateFor(currentVersion) ? stored : null;
     }
 

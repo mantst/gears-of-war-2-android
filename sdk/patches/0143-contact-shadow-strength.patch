@@ -1,0 +1,82 @@
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 7cc97dc..2d2be5d 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -197,8 +197,10 @@ REXCVAR_DEFINE_INT32(vulkan_host_ao_samples, 8, "GPU/Vulkan", "Ambient occlusion
+ REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_radius, 46.0, "GPU/Vulkan",
+                       "Ambient occlusion: how far a surface darkens another, in the game's units (about 2 cm)");
+ REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_max_radius, 72.0, "GPU/Vulkan", "The same in pixels at most");
+-REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_strength, 2.5, "GPU/Vulkan", "Ambient occlusion strength");
+-REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_max_darkening, 0.4, "GPU/Vulkan", "The most light ambient occlusion takes, 0 to 1");
++REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_strength, 3.0, "GPU/Vulkan", "Ambient occlusion strength");
++REXCVAR_DEFINE_DOUBLE(vulkan_host_ao_max_darkening, 0.48, "GPU/Vulkan", "The most light ambient occlusion takes, 0 to 1");
++REXCVAR_DEFINE_DOUBLE(vulkan_host_contact_strength, 1.0, "GPU/Vulkan",
++                      "Strength of the soft shadows under feet (shadows Low and Medium), 1 is normal");
+ REXCVAR_DEFINE_BOOL(vulkan_host_ao_debug, false, "GPU/Vulkan", "Show the ambient occlusion alone, without the scene");
+ REXCVAR_DEFINE_INT32(vulkan_direct_draw, REX_PHONE_DEFAULT(1, 0), "GPU/Vulkan",
+                      "Add one invisible geometry shader draw to each pass, which makes Adreno drivers "
+diff --git a/src/graphics/vulkan/host_ao.h b/src/graphics/vulkan/host_ao.h
+index 40584c5..656d334 100644
+--- a/src/graphics/vulkan/host_ao.h
++++ b/src/graphics/vulkan/host_ao.h
+@@ -24,8 +24,10 @@ struct Settings {
+   float angular_bias = 0.09f;
+ 
+   // Fractional loss of scene color is limited separately.
+-  float strength = 2.5f;
+-  float max_darkening = 0.40f;
++  float strength = 3.0f;
++  float max_darkening = 0.48f;
++  // Of the contact shadows, 1 is normal.
++  float contact_strength = 1.0f;
+ 
+   // Fade the effect out on distant surfaces.
+   float fade_start = 1200.0f;
+@@ -231,7 +233,7 @@ inline bool MakeConstants(const Matrix& matrix,
+ 
+       settings.relative_depth_tolerance,
+       float(settings.samples),
+-      0.0f,
++      settings.contact_strength,
+       0.0f,
+   };
+   return true;
+diff --git a/src/graphics/vulkan/host_ao_shaders.h b/src/graphics/vulkan/host_ao_shaders.h
+index a3fa5b9..f7ae7dd 100644
+--- a/src/graphics/vulkan/host_ao_shaders.h
++++ b/src/graphics/vulkan/host_ao_shaders.h
+@@ -358,11 +358,11 @@ void main() {
+ #if CONTACT_LEVEL == 1
+     const int probes = 4;
+     const float span = 15.0;
+-    const float strength = 0.38;
++    const float strength = 0.456;
+ #else
+     const int probes = 12;
+     const float span = 30.0;
+-    const float strength = 0.53;
++    const float strength = 0.636;
+     reach = 1.0 - smoothstep(650.0, 1350.0, z);
+ #endif
+     float coverage = 0.0;
+@@ -389,7 +389,7 @@ void main() {
+                       * (1.0 - smoothstep(0.22 * span, span, dist));
+         }
+     }
+-    float contact = coverage * (strength / float(probes)) * ground * reach * fade;
++    float contact = coverage * (strength * pc.filtering.z / float(probes)) * ground * reach * fade;
+     darkness = min(pc.shading.y, darkness + (1.0 - darkness) * contact);
+ #endif
+ 
+diff --git a/src/graphics/vulkan/host_ao_vulkan.inc b/src/graphics/vulkan/host_ao_vulkan.inc
+index 04bf987..9c09e0a 100644
+--- a/src/graphics/vulkan/host_ao_vulkan.inc
++++ b/src/graphics/vulkan/host_ao_vulkan.inc
+@@ -47,6 +47,7 @@ host_ao::Settings GetHostAoSettings() {
+   settings.max_radius_pixels = float(REXCVAR_GET(vulkan_host_ao_max_radius));
+   settings.strength = float(REXCVAR_GET(vulkan_host_ao_strength));
+   settings.max_darkening = float(REXCVAR_GET(vulkan_host_ao_max_darkening));
++  settings.contact_strength = float(std::clamp(REXCVAR_GET(vulkan_host_contact_strength), 0.0, 2.0));
+   settings.samples = REXCVAR_GET(vulkan_host_ao_samples) >= 12 ? 12 : 8;
+   return settings;
+ }

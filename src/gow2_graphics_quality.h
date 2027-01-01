@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Santiago Quiroz Upegui and the gow2-recomp contributors
 #pragma once
 
+#include "gow2_shadow_budget.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -25,10 +27,9 @@ inline const std::vector<Setting>& Settings() {
       {"DynamicLights", "gow2_gfx_dynamic_lights", "True", "on", "on", true, {"auto", "on", "off"}},
       {"CompositeDynamicLights", "gow2_gfx_composite_dynamic_lights", "True", "on", "on", true, {"auto", "on", "off"}},
       {"Bloom", "gow2_gfx_bloom", "True", "off", "on", true, {"auto", "on", "off"}},
-      {"UseHighQualityBloom", "gow2_gfx_use_high_quality_bloom", "True", "off", "off", true, {"auto", "on", "off"}},
-      {"MotionBlur", "gow2_gfx_motion_blur", "True", "off", "off", true, {"auto", "on", "off"}},
-      {"DepthOfField", "gow2_gfx_depth_of_field", "True", "off", "on", true, {"auto", "on", "off"}},
-      {"AmbientOcclusion", "gow2_gfx_ambient_occlusion", "True", "off", "off", true, {"auto", "on", "off"}},
+      {"MotionBlur", "gow2_gfx_motion_blur", "True", "off", "off", true, {"auto", "off", "low", "on"}},
+      {"DepthOfField", "gow2_gfx_depth_of_field", "True", "off", "on", true, {"auto", "off", "low", "on"}},
+      {"AmbientOcclusion", "gow2_gfx_ambient_occlusion", "True", "off", "off", true, {"auto", "off", "medium", "on"}},
       {"LensFlares", "gow2_gfx_lens_flares", "True", "off", "on", true, {"auto", "on", "off"}},
       {"Distortion", "gow2_gfx_distortion", "True", "off", "on", true, {"auto", "on", "off"}},
       {"StaticDecals", "gow2_gfx_static_decals", "True", "on", "on", true, {"auto", "on", "off"}},
@@ -48,12 +49,71 @@ inline const std::vector<Setting>& Settings() {
   return settings;
 }
 
-inline std::string PresetValue(const Setting& setting, std::string_view preset) {
+// The phone's menu has one Shadows row for these. The game draws the shadows of figures only with the first two on
+// together. Off is the low value of all five.
+inline constexpr std::string_view kShadowSettings[] = {
+    "gow2_gfx_light_environment_shadows", "gow2_gfx_dynamic_shadows", "gow2_gfx_max_shadow_resolution",
+    "gow2_gfx_shadow_texels_per_pixel", "gow2_gfx_shadow_filter_quality_bias"};
+
+inline bool IsShadowSetting(std::string_view id) {
+  return std::find(std::begin(kShadowSettings), std::end(kShadowSettings), id) != std::end(kShadowSettings);
+}
+
+// A phone has four presets, sorted by the cost measured on a Snapdragon 870 at 720p. Lowest: everything off. Low: what costs
+// next to nothing. Medium: also the simple shadows and the light ambient occlusion, about 1.6 ms. High: the game's own
+// quality. Motion blur and heat haze are the player's choice, no preset turns them on.
+inline constexpr std::string_view kPhonePresets[] = {"lowest", "low", "medium", "high"};
+// What the options stand at until the player changes them; set at the start, see gow2_start_preset.h.
+inline std::string& PhoneDefaultPreset() {
+  static std::string preset = "low";
+  return preset;
+}
+
+inline std::string PhonePresetValue(const Setting& setting, std::string_view preset) {
+  const bool medium = preset == "medium", high = preset == "high";
+  if (setting.key == "MotionBlur" || setting.key == "Distortion") return "off";
+  if (high) return setting.boolean ? "on" : std::string(setting.retail);
+  if (setting.key == "Bloom") return preset == "lowest" ? "off" : "on";
+  if (setting.key == "DepthOfField") return preset == "lowest" ? "off" : "low";
+  if (setting.key == "AmbientOcclusion") return medium ? "medium" : "off";
+  // Low in the Shadows row: both switches on and the three low values.
+  if (medium && setting.boolean && IsShadowSetting(setting.id)) return "on";
+  return std::string(setting.low);
+}
+
+inline std::string PresetValue(const Setting& setting, std::string_view preset, bool android = false) {
+  if (android && std::find(std::begin(kPhonePresets), std::end(kPhonePresets), preset) != std::end(kPhonePresets))
+    return PhonePresetValue(setting, preset);
   if (preset == "low") return std::string(setting.low);
   if (preset == "medium") return std::string(setting.medium);
   if (preset != "high") return {};
   if (setting.boolean) return setting.retail == "True" ? "on" : "off";
   return std::string(setting.retail);
+}
+
+// What "auto" comes to on Android, see Compose().
+inline std::string AndroidAutoValue(const Setting& setting) {
+  return setting.key == "LightEnvironmentShadows" ? "off" : PresetValue(setting, "high");
+}
+
+// The phone's presets set the texture filter too (anisotropic_override: 0 is off, 3 is 4x, 4 is 8x, 5 is 16x).
+inline std::string_view PresetAnisotropy(std::string_view preset) {
+  if (preset == "lowest") return "0";
+  if (preset == "high") return "5";
+  return preset == "medium" ? "4" : "3";
+}
+
+// The preset the rows of Settings() stand for, or nothing.
+template <typename Read>
+inline std::string_view MatchingPreset(const Read& read, bool android = false) {
+  for (std::string_view preset : kPhonePresets) {
+    if (!android && preset == "lowest") continue;
+    const bool matches = std::all_of(Settings().begin(), Settings().end(), [&](const Setting& s) {
+      return read(s.id) == PresetValue(s, preset, android);
+    });
+    if (matches) return preset;
+  }
+  return {};
 }
 
 template <typename Read>
@@ -62,13 +122,9 @@ inline std::string DetectPreset(const Read& read, bool android = false) {
     return read(s.id) == "auto";
   });
   if (all_auto && !android) return "high";
-  for (std::string_view preset : {"low", "medium", "high"}) {
-    const bool matches = std::all_of(Settings().begin(), Settings().end(), [&](const Setting& s) {
-      return read(s.id) == PresetValue(s, preset);
-    });
-    if (matches) return std::string(preset);
-  }
-  return "custom";
+  const std::string_view preset = MatchingPreset(read, android);
+  if (preset.empty() || (android && read("anisotropic_override") != PresetAnisotropy(preset))) return "custom";
+  return std::string(preset);
 }
 
 inline std::string Lower(std::string_view value) {
@@ -131,19 +187,36 @@ inline void ApplyRaw(Pairs* pairs, std::string_view raw) {
   }
 }
 
+// Switched while playing (gow2_screen_effects.cpp, gow2_heat_haze.cpp). The game's own switches stay on: DepthOfField off takes the colour
+// filter away with the blur, Bloom off does nothing.
+// Low is on for the engine and weaker in gow2_screen_effects.cpp; "on" is the full strength, High in the menu.
+inline bool HasLow(const Setting& setting) {
+  return setting.boolean && std::find(setting.choices.begin(), setting.choices.end(), "low") != setting.choices.end();
+}
+
+inline bool IsLive(std::string_view key) { return key == "Bloom" || key == "DepthOfField" || key == "Distortion"; }
+
 template <typename Read>
-inline Pairs Compose(bool android, const Read& read, std::string_view raw) {
+inline Pairs Compose(bool android, const Read& read, std::string_view raw, bool host_ao = true) {
   Pairs pairs;
   if (android) SetPair(&pairs, "LightEnvironmentShadows", "off");
   for (const auto& setting : Settings()) {
+    if (IsLive(setting.key)) continue;
     const std::string value = read(setting.id);
     if (value == "auto") continue;
     if (std::find(setting.choices.begin(), setting.choices.end(), value) == setting.choices.end()) continue;
-    SetPair(&pairs, setting.key, value);
+    SetPair(&pairs, setting.key, setting.boolean && (value == "low" || value == "medium") ? "on" : value);
   }
   const std::string render_scale = read("gow2_render_scale");
   if (render_scale == "85" || render_scale == "75" || render_scale == "50")
     SetPair(&pairs, "ScreenPercentage", render_scale);
+  // Keep the five saved row values intact. Only change the engine bundle.
+  if (android && shadow_limit::Budget(read)) {
+    SetPair(&pairs, "DynamicShadows", "off");
+    SetPair(&pairs, "LightEnvironmentShadows", "off");
+    // Reserve the final multiply even in contact-only mode.
+    if (host_ao) SetPair(&pairs, "AmbientOcclusion", "on");
+  }
   ApplyRaw(&pairs, raw);
   return pairs;
 }

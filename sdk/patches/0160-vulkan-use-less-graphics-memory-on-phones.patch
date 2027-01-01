@@ -1,0 +1,338 @@
+diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
+index 50033ef..fb7a112 100644
+--- a/include/rex/graphics/pipeline/render_target/cache.h
++++ b/include/rex/graphics/pipeline/render_target/cache.h
+@@ -699,6 +699,7 @@ class RenderTargetCache {
+   // If failed to create, may contain nullptr to prevent attempting to create a
+   // render target twice.
+   std::unordered_map<RenderTargetKey, RenderTarget*, RenderTargetKey::Hasher> render_targets_;
++  uint32_t tallest_estimate_ = 0;
+ 
+   // Map of host render targets currently containing the most up-to-date version
+   // of the tile. Has no gaps, unused parts are represented by empty render
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 24b5234..22a070b 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -173,6 +173,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   // image, or VK_NULL_HANDLE if it is not a single-sampled 8_8_8_8 target of at least this size.
+   VkImage UseLastColorTargetAsCopySource(uint32_t width, uint32_t height);
+ 
++  // For the memory report.
++  uint32_t created_surface_count() const { return created_surface_count_; }
++  uint64_t created_surface_bytes() const { return created_surface_bytes_; }
++
+  protected:
+   uint32_t GetMaxRenderTargetWidth() const override;
+   uint32_t GetMaxRenderTargetHeight() const override;
+@@ -186,6 +190,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   void RequestPixelShaderInterlockBarrier() override;
+ 
+  private:
++  uint32_t created_surface_count_ = 0;
++  uint64_t created_surface_bytes_ = 0;
++
+   enum class EdramBufferUsage {
+     // There's no need for combined fragment and compute usages.
+     // With host render targets, the usual usage sequence is as follows:
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 702c4b5..09d7db4 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -235,6 +235,9 @@ class VulkanTextureCache final : public TextureCache {
+                                     NativeResolveSourceUsage& source_usage,
+                                     NativeResolveWriteCounts& counts);
+ 
++  // Memory taken from the system for textures, and the part of it in use.
++  void GetMemoryBlocks(uint64_t& taken_bytes_out, uint64_t& used_bytes_out) const;
++
+  protected:
+   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;
+   bool IsScaledResolveSupportedForFormat(TextureKey key) const override;
+diff --git a/include/rex/ui/graphics_upload_buffer_pool.h b/include/rex/ui/graphics_upload_buffer_pool.h
+index 517513c..7f06696 100644
+--- a/include/rex/ui/graphics_upload_buffer_pool.h
++++ b/include/rex/ui/graphics_upload_buffer_pool.h
+@@ -39,6 +39,9 @@ class GraphicsUploadBufferPool {
+   // implementation doesn't require explicit flushing.
+   void FlushWrites();
+ 
++  // Memory of the pages of all pools, for the memory report.
++  static size_t total_page_bytes();
++
+  protected:
+   // Extended by the implementation.
+   struct Page {
+@@ -76,6 +79,19 @@ class GraphicsUploadBufferPool {
+ 
+   size_t current_page_used_ = 0;
+   size_t current_page_flushed_ = 0;
++
++ private:
++  // Loading a level needs many more pages than playing it, so pages that stayed free for a while are deleted.
++  static constexpr size_t kSparePages = 8;
++  static constexpr uint32_t kReclaimsPerPeriod = 300;
++  static constexpr size_t kPagesDeletedAtOnce = 4;
++  void DeleteSparePages(size_t pages_in_flight);
++
++  size_t page_count_ = 0;
++  // Most pages in flight in the current period, and the number of pages to keep because of the one before.
++  size_t pages_needed_ = 0;
++  size_t pages_kept_ = SIZE_MAX;
++  uint32_t reclaims_in_period_ = 0;
+ };
+ 
+ }  // namespace ui
+diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
+index d164bad..20315f9 100644
+--- a/src/graphics/pipeline/render_target/cache.cpp
++++ b/src/graphics/pipeline/render_target/cache.cpp
+@@ -618,13 +618,19 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+ 
+   // Estimate height used by render targets (for color for writes, for depth /
+   // stencil for both reads and writes) from various sources.
++  const uint32_t height_estimated = draw_extent_estimator_.EstimateMaxY(
++      interlock_barrier_only ? REXCVAR_GET(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend)
++                             : true,
++      vertex_shader);
+   uint32_t height_used =
+-      std::min(GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples),
+-               draw_extent_estimator_.EstimateMaxY(
+-                   interlock_barrier_only
+-                       ? REXCVAR_GET(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend)
+-                       : true,
+-                   vertex_shader));
++      std::min(GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples), height_estimated);
++  if (height_estimated > tallest_estimate_) {
++    tallest_estimate_ = height_estimated;
++    REXGPU_INFO("SURFACE tallest drawing so far: {} rows, {} wide, {}x, the surface has {}", height_estimated,
++                RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, msaa_samples),
++                uint32_t(1) << uint32_t(msaa_samples),
++                GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples));
++  }
+ 
+   // Sorted by EDRAM base and then by index in the pipeline - for simplicity,
+   // treat render targets placed closer to the end of the EDRAM as truncating
+@@ -1119,6 +1125,13 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
+                                           pitch_pixels - clear_rectangle.x_pixels);
+   clear_rectangle.height_pixels = std::min(uint32_t(resolve_info.height_div_8) << 3,
+                                            render_target_height_pixels - clear_rectangle.y_pixels);
++  if (clear_rectangle.height_pixels < uint32_t(resolve_info.height_div_8) << 3) {
++    static uint32_t cut_clears = 0;
++    if (cut_clears++ < 20) {
++      REXGPU_INFO("SURFACE clear cut: rows {} + {}, the surface has {}", clear_rectangle.y_pixels,
++                  uint32_t(resolve_info.height_div_8) << 3, render_target_height_pixels);
++    }
++  }
+   if (!clear_rectangle.width_pixels || !clear_rectangle.height_pixels) {
+     // Outside the pitch / height (or initially specified as 0).
+     return false;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index a231d9e..e0f2f3c 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -7697,6 +7697,19 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     // FIXME(Triang3l): This will result in a memory leak if the guest is not
+     // presenting.
+     uniform_buffer_pool_->Reclaim(frame_completed_);
++#if REX_PLATFORM_ANDROID
++    static uint64_t memory_logged_at = 0;
++    const uint64_t memory_now = rex::chrono::Clock::QueryHostUptimeMillis();
++    if (memory_now >= memory_logged_at + 10000) {
++      memory_logged_at = memory_now;
++      uint64_t texture_blocks = 0, texture_used = 0;
++      texture_cache_->GetMemoryBlocks(texture_blocks, texture_used);
++      REXGPU_INFO("GPUMEMORY surfaces {} MB in {}, textures {} MB of {} MB, transfer pages {} MB, scratch {} MB",
++                  render_target_cache_->created_surface_bytes() >> 20,
++                  render_target_cache_->created_surface_count(), texture_used >> 20, texture_blocks >> 20,
++                  ui::GraphicsUploadBufferPool::total_page_bytes() >> 20, scratch_buffer_size_ >> 20);
++    }
++#endif
+     while (!single_transient_descriptors_used_.empty()) {
+       const UsedSingleTransientDescriptor& used_transient_descriptor =
+           single_transient_descriptors_used_.front();
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index a2ed47d..6140a66 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -47,6 +47,11 @@
+ 
+ REXCVAR_DECLARE(std::string, vulkan_fxaa_scene_shaders);
+ 
++REXCVAR_DEFINE_INT32(vulkan_surface_max_height, REX_PHONE_DEFAULT(2048, 0), "GPU/Vulkan",
++                     "Tallest render target in console pixels. Without a limit each one is as tall as the whole "
++                     "video memory of the console (960x5472 for a 960x544 picture) and takes 21 to 42 MB. 0 = no limit")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ REXCVAR_DEFINE_INT32(vulkan_direct_copies, REX_PHONE_DEFAULT(15, 0), "GPU/Vulkan",
+                      "Shorter ways for the copies of finished pictures, sum of: 1 - write them to the console's memory "
+                      "in one step, 2 - also fill the texture that is read next when it was out of date. 4 also copies "
+@@ -2044,7 +2049,14 @@ uint32_t VulkanRenderTargetCache::GetMaxRenderTargetWidth() const {
+ uint32_t VulkanRenderTargetCache::GetMaxRenderTargetHeight() const {
+   const ui::vulkan::VulkanDevice::Properties& device_properties =
+       command_processor_.GetVulkanDevice()->properties();
+-  return std::min(device_properties.maxFramebufferHeight, device_properties.maxImageDimension2D);
++  const uint32_t device_limit =
++      std::min(device_properties.maxFramebufferHeight, device_properties.maxImageDimension2D);
++  // Everything drawn, cleared and copied is clamped to this height, so it must not change while running.
++  static const int32_t limit = REXCVAR_GET(vulkan_surface_max_height);
++  if (limit <= 0) {
++    return device_limit;
++  }
++  return std::min(device_limit, std::max(uint32_t(limit), uint32_t(1024)) * draw_resolution_scale_y());
+ }
+ 
+ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(RenderTargetKey key) {
+@@ -2107,9 +2119,10 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
+   }
+   VkImage image;
+   VkDeviceMemory memory;
++  VkDeviceSize memory_size = 0;
+   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+           vulkan_device, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, image,
+-          memory)) {
++          memory, nullptr, &memory_size)) {
+     REXGPU_ERROR(
+         "VulkanRenderTarget: Failed to create a {}x{} {}xMSAA {} render target "
+         "image",
+@@ -2118,6 +2131,13 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
+     return nullptr;
+   }
+ 
++  ++created_surface_count_;
++  created_surface_bytes_ += memory_size;
++  REXGPU_INFO("SURFACE {} {}x{} {}x format {} base {}: {} MB", key.is_depth ? "depth" : "color",
++              image_create_info.extent.width, image_create_info.extent.height,
++              uint32_t(1) << uint32_t(key.msaa_samples), uint32_t(key.resource_format),
++              uint32_t(key.base_tiles), memory_size >> 20);
++
+   // Create the image views.
+ 
+   VkImageViewCreateInfo view_create_info;
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index aea8b66..7d2a0d2 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -4080,6 +4080,19 @@ bool VulkanTextureCache::Initialize() {
+   return true;
+ }
+ 
++void VulkanTextureCache::GetMemoryBlocks(uint64_t& taken_bytes_out, uint64_t& used_bytes_out) const {
++  VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
++  if (vma_allocator_ != VK_NULL_HANDLE) {
++    vmaGetHeapBudgets(vma_allocator_, budgets);
++  }
++  taken_bytes_out = 0;
++  used_bytes_out = 0;
++  for (const VmaBudget& budget : budgets) {
++    taken_bytes_out += budget.statistics.blockBytes;
++    used_bytes_out += budget.statistics.allocationBytes;
++  }
++}
++
+ const VulkanTextureCache::HostFormatPair& VulkanTextureCache::GetHostFormatPair(
+     TextureKey key) const {
+   const HostFormatPair& host_format_pair = host_formats_[uint32_t(key.format)];
+diff --git a/src/ui/graphics_upload_buffer_pool.cpp b/src/ui/graphics_upload_buffer_pool.cpp
+index 407498e..bd1a734 100644
+--- a/src/ui/graphics_upload_buffer_pool.cpp
++++ b/src/ui/graphics_upload_buffer_pool.cpp
+@@ -11,6 +11,9 @@
+ 
+ #include <algorithm>
+ 
++#include <algorithm>
++#include <atomic>
++
+ #include <rex/assert.h>
+ #include <rex/math.h>
+ #include <rex/ui/graphics_upload_buffer_pool.h>
+@@ -18,11 +21,23 @@
+ namespace rex {
+ namespace ui {
+ 
++namespace {
++std::atomic<size_t> total_page_bytes_{0};
++}  // namespace
++
++size_t GraphicsUploadBufferPool::total_page_bytes() {
++  return total_page_bytes_.load(std::memory_order_relaxed);
++}
++
+ GraphicsUploadBufferPool::~GraphicsUploadBufferPool() {
+   ClearCache();
+ }
+ 
+ void GraphicsUploadBufferPool::Reclaim(uint64_t completed_submission_index) {
++  size_t pages_in_flight = writable_first_ ? 1 : 0;
++  for (const Page* page = submitted_first_; page; page = page->next_) {
++    ++pages_in_flight;
++  }
+   while (submitted_first_) {
+     if (submitted_first_->last_submission_index_ > completed_submission_index) {
+       break;
+@@ -39,6 +54,31 @@ void GraphicsUploadBufferPool::Reclaim(uint64_t completed_submission_index) {
+   if (!submitted_first_) {
+     submitted_last_ = nullptr;
+   }
++  DeleteSparePages(pages_in_flight);
++}
++
++void GraphicsUploadBufferPool::DeleteSparePages(size_t pages_in_flight) {
++  pages_needed_ = std::max(pages_needed_, pages_in_flight);
++  if (++reclaims_in_period_ >= kReclaimsPerPeriod) {
++    pages_kept_ = pages_needed_ + kSparePages;
++    pages_needed_ = 0;
++    reclaims_in_period_ = 0;
++  } else if (pages_kept_ != SIZE_MAX) {
++    pages_kept_ = std::max(pages_kept_, pages_in_flight + kSparePages);
++  }
++  // The first writable page is the one being filled, the GPU is done with all the others.
++  for (size_t i = 0; i < kPagesDeletedAtOnce && page_count_ > pages_kept_ && writable_first_ &&
++                     writable_first_->next_;
++       ++i) {
++    Page* const page = writable_first_->next_;
++    writable_first_->next_ = page->next_;
++    if (writable_last_ == page) {
++      writable_last_ = writable_first_;
++    }
++    delete page;
++    --page_count_;
++    total_page_bytes_ -= page_size_;
++  }
+ }
+ 
+ void GraphicsUploadBufferPool::ChangeSubmissionTimeline() {
+@@ -62,6 +102,8 @@ void GraphicsUploadBufferPool::ChangeSubmissionTimeline() {
+ 
+ void GraphicsUploadBufferPool::ClearCache() {
+   // Called from the destructor - must not call virtual functions here.
++  total_page_bytes_ -= page_count_ * page_size_;
++  page_count_ = 0;
+   current_page_flushed_ = 0;
+   current_page_used_ = 0;
+   while (submitted_first_) {
+@@ -130,6 +172,8 @@ GraphicsUploadBufferPool::Page* GraphicsUploadBufferPool::Request(uint64_t submi
+       writable_first_->last_submission_index_ = submission_index;
+       writable_first_->next_ = nullptr;
+       writable_last_ = writable_first_;
++      ++page_count_;
++      total_page_bytes_ += page_size_;
+       // After CreatePageImplementation (more specifically, the first successful
+       // call), page_size_ may grow - but this doesn't matter here.
+     }
+diff --git a/src/ui/vulkan/vulkan_mem_alloc.cpp b/src/ui/vulkan/vulkan_mem_alloc.cpp
+index 9ffc2d1..0a0ee51 100644
+--- a/src/ui/vulkan/vulkan_mem_alloc.cpp
++++ b/src/ui/vulkan/vulkan_mem_alloc.cpp
+@@ -85,6 +85,10 @@ VmaAllocator CreateVmaAllocator(const VulkanDevice* const vulkan_device,
+   allocator_create_info.pVulkanFunctions = &vma_vulkan_functions;
+   allocator_create_info.instance = vulkan_instance->instance();
+   allocator_create_info.vulkanApiVersion = vulkan_device->properties().apiVersion;
++#if REX_PLATFORM_ANDROID
++  // The default of 256 MB can leave much of the last block unused, and phones share this memory with everything else.
++  allocator_create_info.preferredLargeHeapBlockSize = VkDeviceSize(32) << 20;
++#endif
+   VmaAllocator allocator;
+   if (vmaCreateAllocator(&allocator_create_info, &allocator) != VK_SUCCESS) {
+     REXLOG_ERROR("Failed to create a Vulkan Memory Allocator instance");

@@ -6,9 +6,15 @@
 
 #include "gow2_android_thermal.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#if defined(__ANDROID__)
+#include <fcntl.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -59,11 +65,54 @@ void LogFrameStats(const FrameStats& stats) {
 
 RollingFps g_rolling;
 
+#if defined(__ANDROID__)
+constexpr int64_t kMapsLogIntervalUs = 60'000'000;
+std::atomic<int64_t> g_maps_last_us{0};
+std::atomic<bool> g_maps_in_flight{false};
+std::atomic<int> g_maps_peak{0};
+
+void MaybeLogSelfMaps(int64_t now_us) {
+  int64_t last = g_maps_last_us.load(std::memory_order_relaxed);
+  if (last != 0 && (now_us - last) < kMapsLogIntervalUs) return;
+  if (!g_maps_last_us.compare_exchange_strong(last, now_us, std::memory_order_relaxed)) return;
+  if (g_maps_in_flight.exchange(true, std::memory_order_acq_rel)) return;
+  std::thread([] {
+    int count = -1;
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      count = 0;
+      char buf[16384];
+      ssize_t n;
+      while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; ++i) {
+          if (buf[i] == '\n') ++count;
+        }
+      }
+      close(fd);
+    }
+    if (count >= 0) {
+      int peak = g_maps_peak.load(std::memory_order_relaxed);
+      while (count > peak &&
+             !g_maps_peak.compare_exchange_weak(peak, count, std::memory_order_relaxed)) {
+      }
+      if (count > peak) peak = count;
+      REXLOG_INFO("VMAMAPS count={} peak={}", count, peak);
+    } else {
+      REXLOG_WARN("VMAMAPS /proc/self/maps unreadable");
+    }
+    g_maps_in_flight.store(false, std::memory_order_release);
+  }).detach();
+}
+#endif
+
 void CountFrame() {
   const int64_t now = NowUs();
   std::lock_guard<std::mutex> lock(g_window_mutex);
   g_rolling.RecordFrame(now);
   if (!REXCVAR_GET(gow2_frame_log)) return;
+#if defined(__ANDROID__)
+  MaybeLogSelfMaps(now);
+#endif
   const auto stats = g_window.RecordFrame(now);
   if (stats) LogFrameStats(*stats);
 }

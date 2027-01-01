@@ -1,0 +1,746 @@
+diff --git a/include/rex/graphics/depth_probe.h b/include/rex/graphics/depth_probe.h
+index 80b7760..f70e788 100644
+--- a/include/rex/graphics/depth_probe.h
++++ b/include/rex/graphics/depth_probe.h
+@@ -14,6 +14,13 @@ namespace rex::graphics::depth_probe {
+ 
+ constexpr uint32_t kTileSize = 8;       // pixels per side
+ constexpr uint32_t kMaxTiles = 65536;
++constexpr uint32_t kMaxCasters = 16;
++
++struct Caster {
++  float centre[3];
++  float extent[3];
++  float weight;
++};
+ 
+ struct Picture {
+   uint64_t serial = 0;  // 0 = none yet
+@@ -95,5 +102,8 @@ void GetHazeCounts(uint32_t& all, uint32_t& any_pixel);
+ void Publish(const uint32_t* raw, uint32_t tiles_x, uint32_t tiles_y, uint64_t camera);
+ // Replaces picture when there is a newer one. Returns whether it holds one.
+ bool Latest(Picture& picture);
++// Shadow-casting boxes for a camera from AddCamera, kept for the latest 16 cameras.
++void SetCasters(uint64_t camera, const Caster* casters, uint32_t count);
++uint32_t GetCasters(uint64_t camera, Caster* out);
+ 
+ }  // namespace rex::graphics::depth_probe
+diff --git a/src/graphics/pipeline/texture/util.cpp b/src/graphics/pipeline/texture/util.cpp
+index f12f93e..e70d8ce 100644
+--- a/src/graphics/pipeline/texture/util.cpp
++++ b/src/graphics/pipeline/texture/util.cpp
+@@ -590,10 +590,17 @@ void GetClampModesForDimension(const xenos::xe_gpu_texture_fetch_t& fetch,
+ 
+ namespace rex::graphics::depth_probe {
+ namespace {
++constexpr uint64_t kCasterCameras = 16;
++struct CasterList {
++  uint64_t camera = 0;
++  uint32_t count = 0;
++  Caster casters[kMaxCasters];
++};
+ std::atomic<uint32_t> g_view{0};
+ std::mutex g_mutex;
+ Picture g_picture;
+ CameraFinder g_cameras;
++CasterList g_casters[kCasterCameras];
+ std::atomic<uint32_t> g_haze{0}, g_haze_bent{0};
+ }  // namespace
+ 
+@@ -642,4 +649,21 @@ bool Latest(Picture& picture) {
+   if (g_picture.serial != picture.serial) picture = g_picture;
+   return picture.serial != 0;
+ }
++void SetCasters(uint64_t camera, const Caster* casters, uint32_t count) {
++  if (!camera) return;
++  std::lock_guard<std::mutex> lock(g_mutex);
++  CasterList& slot = g_casters[camera % kCasterCameras];
++  slot.camera = camera;
++  const uint32_t n = casters ? std::min(count, kMaxCasters) : 0u;
++  slot.count = n;
++  for (uint32_t i = 0; i < n; ++i) slot.casters[i] = casters[i];
++}
++uint32_t GetCasters(uint64_t camera, Caster* out) {
++  if (!camera || !out) return 0;
++  std::lock_guard<std::mutex> lock(g_mutex);
++  const CasterList& slot = g_casters[camera % kCasterCameras];
++  if (slot.camera != camera) return 0;
++  for (uint32_t i = 0; i < slot.count; ++i) out[i] = slot.casters[i];
++  return slot.count;
++}
+ }  // namespace rex::graphics::depth_probe
+diff --git a/src/graphics/vulkan/host_ao.h b/src/graphics/vulkan/host_ao.h
+index 38b6b3d..84bf59b 100644
+--- a/src/graphics/vulkan/host_ao.h
++++ b/src/graphics/vulkan/host_ao.h
+@@ -90,16 +90,45 @@ struct alignas(16) Constants {
+   float light_y;
+   float light_z;
+   float figure_radius;
++
++  // vec4 axis: the world's x axis in view space (right, down, forward), and number of figures
++  float axis_x;
++  float axis_y;
++  float axis_z;
++  float figures;
+ };
+ 
+ static_assert(std::is_standard_layout_v<Constants>);
+-static_assert(sizeof(Constants) == 112);
++static_assert(sizeof(Constants) == 128);
+ static_assert(alignof(Constants) == 16);
+ static_assert(offsetof(Constants, width) == 0);
+ static_assert(offsetof(Constants, inv_focal_x) == 16);
+ static_assert(offsetof(Constants, radius) == 32);
+ static_assert(offsetof(Constants, strength) == 48);
+ static_assert(offsetof(Constants, relative_depth_tolerance) == 64);
++static_assert(offsetof(Constants, up_x) == 80);
++static_assert(offsetof(Constants, light_x) == 96);
++static_assert(offsetof(Constants, axis_x) == 112);
++
++constexpr uint32_t kMaxFigures = 16;
++
++struct alignas(16) Figure {
++  float centre[3];
++  float weight;
++  float extent[3];
++  float reserved;
++};
++
++struct alignas(16) Figures {
++  Figure list[kMaxFigures];
++};
++
++static_assert(std::is_standard_layout_v<Figure>);
++static_assert(sizeof(Figure) == 32);
++static_assert(alignof(Figure) == 16);
++static_assert(std::is_standard_layout_v<Figures>);
++static_assert(sizeof(Figures) == 512);
++static_assert(alignof(Figures) == 16);
+ 
+ struct Sizes {
+   uint32_t width;
+@@ -262,8 +291,47 @@ inline bool MakeConstants(const Matrix& matrix,
+       -(kLight[0] * matrix.m[0][1] + kLight[1] * matrix.m[1][1] + kLight[2] * matrix.m[2][1]) / p.p11,
+       kLight[0] * matrix.m[0][3] + kLight[1] * matrix.m[1][3] + kLight[2] * matrix.m[2][3],
+       settings.figure_radius,
++
++      matrix.m[0][0] / p.p00,
++      -matrix.m[0][1] / p.p11,
++      matrix.m[0][3],
++      0.0f,
+   };
+   return true;
+ }
+ 
++// Transforms world-space caster boxes into view space (right, down, forward), leaving out figures
++// more than 300 units behind the camera. Returns the number written into out.
++template <typename Box>
++inline uint32_t MakeFigures(const Matrix& matrix, const Box* boxes, uint32_t count, Figures& out) {
++  out = {};
++  if (!boxes || !count) return 0;
++  Projection p;
++  if (!GetProjection(matrix, p)) return 0;
++  const auto& m = matrix.m;
++  uint32_t n = 0;
++  for (uint32_t i = 0; i < count && n < kMaxFigures; ++i) {
++    const float cx = boxes[i].centre[0];
++    const float cy = boxes[i].centre[1];
++    const float cz = boxes[i].centre[2];
++    const float clip_x = cx * m[0][0] + cy * m[1][0] + cz * m[2][0] + m[3][0];
++    const float clip_y = cx * m[0][1] + cy * m[1][1] + cz * m[2][1] + m[3][1];
++    const float clip_w = cx * m[0][3] + cy * m[1][3] + cz * m[2][3] + m[3][3];
++    const float vx = clip_x / p.p00;
++    const float vy = -clip_y / p.p11;
++    const float vz = clip_w;
++    if (!(vz >= -300.0f) || !std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) continue;
++    Figure& f = out.list[n++];
++    f.centre[0] = vx;
++    f.centre[1] = vy;
++    f.centre[2] = vz;
++    f.weight = boxes[i].weight;
++    f.extent[0] = boxes[i].extent[0];
++    f.extent[1] = boxes[i].extent[1];
++    f.extent[2] = boxes[i].extent[2];
++    f.reserved = 0.0f;
++  }
++  return n;
++}
++
+ }  // namespace rex::graphics::host_ao
+diff --git a/src/graphics/vulkan/host_ao_shaders.h b/src/graphics/vulkan/host_ao_shaders.h
+index 1e4015e..b30d0e1 100644
+--- a/src/graphics/vulkan/host_ao_shaders.h
++++ b/src/graphics/vulkan/host_ao_shaders.h
+@@ -25,6 +25,9 @@ layout(push_constant, std430) uniform Constants {
+     vec4 geometry;
+     vec4 shading;
+     vec4 filtering;
++    vec4 up;
++    vec4 light;
++    vec4 axis;
+ } pc;
+ 
+ // Xbox 360 2D tiled address, 32 bits per pixel.
+@@ -124,6 +127,17 @@ layout(rgba16f, set = 0, binding = 1)
+ 
+ layout(set = 0, binding = 2) uniform sampler2D halfDepth;
+ 
++#ifdef CONTACT_LEVEL
++struct Figure {
++    vec4 centreWeight;
++    vec4 extentPad;
++};
++
++layout(std140, set = 0, binding = 3) uniform Figures {
++    Figure list[16];
++} figures;
++#endif
++
+ layout(push_constant, std430) uniform Constants {
+     uvec4 image;
+     vec4 camera;
+@@ -132,6 +146,7 @@ layout(push_constant, std430) uniform Constants {
+     vec4 filtering;
+     vec4 up;
+     vec4 light;
++    vec4 axis;
+ } pc;
+ 
+ // Stable, symmetric pairs. Different distances are deliberately
+@@ -360,13 +375,7 @@ void main() {
+     // by their height and separation in the local tangent plane.
+     float ground = smoothstep(0.45, 0.88, dot(normal, pc.up.xyz));
+     float reach = 1.0 - smoothstep(350.0, 850.0, z);
+-#if CONTACT_LEVEL == 1
+-    const int probes = 6;
+-    float span = 40.0;
+-    const float strength = 0.50;
+-#else
+     const int probes = 12;
+-    float span = 60.0;
+     const float strength = CONTACT_LEVEL == 2 ? 0.45 : 0.65;
+ #if CONTACT_LEVEL == 2
+     reach = 1.0 - smoothstep(650.0, 1350.0, z);
+@@ -375,183 +384,147 @@ void main() {
+     // less and a full one from 128, at 1.27 shadow pixels for one of the picture.
+     reach = (1.0 - clamp((pc.light.w * q / invFocal.y * 1.27 - 64.0) / 64.0, 0.0, 1.0)) * (1.0 - smoothstep(1700.0, 2350.0, z));
+ #endif
+-#endif
+-    span *= pc.filtering.w;
+     float coverage = 0.0;
+-    int unseen = 0;
+     // From above the sides of things are out of sight: their tops have to count, and they may lie in any direction.
+     float steep = smoothstep(0.45, 0.9, -pc.up.z);
+-    float low = mix(16.0, 110.0, steep), high = mix(28.0, 150.0, steep);
+-#if CONTACT_LEVEL >= 2
++    int figureCount = min(int(pc.axis.w), 16);
++    vec3 axisZ = pc.up.xyz;
++    vec3 axisX = pc.axis.xyz;
++    vec3 axisY = cross(axisZ, axisX);
+     // The shadow of the whole body: walk from the ground towards one high light, and look whether something seen in
+     // the picture stands in the way. Wider steps to the side further up, so that the shadow gets softer with height.
+-    if (ground * reach > 0.0) {
+-        float shift = (float(kOrder[(dst.y & 3)*4 + (dst.x & 3)]) + 0.5) / 16.0;
+-        float thick = mix(34.0, 150.0, steep);
++    if (ground * reach > 0.0 && figureCount > 0) {
+         vec3 start = ray * z;
+-        vec3 side = normalize(cross(pc.light.xyz, pc.up.xyz));
+-        for (int j = 0; j < probes; ++j) {
+-            float a = (float(j) + shift) / float(probes);
+-            float t = mix(7.0, 175.0, a) * pc.filtering.w;
+-            vec3 at = start + pc.light.xyz * t + side * (fract(shift * 7.0 + float(j) * 0.618034) - 0.5) * (5.0 + 0.13 * t);
+-            if (at.z < 1.0) break;
+-            ivec2 pos = ivec2(floor(at.xy / (at.z * invFocal) + 0.5 * vec2(pc.image.xy)));
+-            // Past the edge of the picture: what stands at the edge goes on in the same plane (reciprocal depth is
+-            // linear on a plane).
+-            ivec2 inside = clamp(pos, ivec2(0), ivec2(pc.image.xy) - 1);
+-            ivec2 out_ = pos - inside;
+-            float past = length(vec2(out_)) / float(pc.image.y);
+-            if (past > 1.0) break;
+-            float oq = texelFetch(halfDepth, inside / 2, 0).r, edge = oq;
+-            if (oq <= 0.0) continue;
+-            vec2 grad = vec2(0.0);
+-            float planeConf = 1.0;
+-            float extrapFade = 1.0;
+-            if (past > 0.0) {
+-                vec2 limLo = 14.0 * edge * invFocal;
+-                vec2 limHi = 32.0 * edge * invFocal;
+-                if (out_.x != 0) {
+-                    int sx = out_.x > 0 ? -4 : 4;
+-                    float qx = texelFetch(halfDepth, (inside + ivec2(sx, 0)) / 2, 0).r;
+-                    float dx = qx - edge;
+-                    float wx = qx > 0.0 ? 1.0 - smoothstep(limLo.x, limHi.x, abs(dx)) : 0.0;
+-                    grad.x = (dx / float(sx)) * wx;
+-                    planeConf *= wx;
++        float tMin = 7.0;
++        float tMax = 175.0 * pc.filtering.w;
++        float lx = dot(pc.light.xyz, axisX);
++        float ly = dot(pc.light.xyz, axisY);
++        float lz = dot(pc.light.xyz, axisZ);
++        float marchMin = tMax;
++        float marchMax = tMin;
++        bool anyHit = false;
++        bool onFigure = false;
++        for (int i = 0; i < figureCount; ++i) {
++            vec3 d = start - figures.list[i].centreWeight.xyz;
++            vec3 ext = figures.list[i].extentPad.xyz;
++            float bound = max(max(ext.x, ext.y), ext.z) + tMax + 25.0;
++            if (dot(d, d) > bound * bound) continue;
++            float sx = dot(d, axisX);
++            float sy = dot(d, axisY);
++            float sz = dot(d, axisZ);
++            float bx = sx / max(ext.x, 1.0);
++            float by = sy / max(ext.y, 1.0);
++            if (bx * bx + by * by <= 1.0 && sz > -ext.z + 12.0 && sz <= ext.z + 6.0) {
++                onFigure = true;
++                break;
++            }
++            float tz0 = tMin;
++            float tz1 = tMax;
++            if (abs(lz) > 1e-5) {
++                float a0 = (-ext.z - 4.0 - sz) / lz;
++                float a1 = (ext.z + 6.0 - sz) / lz;
++                tz0 = max(tz0, min(a0, a1));
++                tz1 = min(tz1, max(a0, a1));
++            } else if (sz < -ext.z - 4.0 || sz > ext.z + 6.0) {
++                continue;
++            }
++            if (tz0 > tz1) continue;
++            // Radii 14 larger than the figure's cylinder (ext + 8) to cover the side offsets.
++            float invRx = 1.0 / (ext.x + 22.0);
++            float invRy = 1.0 / (ext.y + 22.0);
++            vec2 p2 = vec2(sx * invRx, sy * invRy);
++            vec2 v2 = vec2(lx * invRx, ly * invRy);
++            float qa = dot(v2, v2);
++            float qb = dot(p2, v2);
++            float qc = dot(p2, p2) - 1.0;
++            float tr0 = tz0;
++            float tr1 = tz1;
++            if (qa > 1e-8) {
++                float disc = qb * qb - qa * qc;
++                if (disc < 0.0) continue;
++                float root = sqrt(disc);
++                tr0 = max(tr0, (-qb - root) / qa);
++                tr1 = min(tr1, (-qb + root) / qa);
++            } else if (qc > 0.0) {
++                continue;
++            }
++            if (tr0 <= tr1) {
++                marchMin = min(marchMin, tr0);
++                marchMax = max(marchMax, tr1);
++                anyHit = true;
++            }
++        }
++        if (anyHit && !onFigure) {
++            float shift = (float(kOrder[(dst.y & 3) * 4 + (dst.x & 3)]) + 0.5) / 16.0;
++            float thick = mix(34.0, 150.0, steep);
++            vec3 side = normalize(cross(pc.light.xyz, pc.up.xyz));
++            for (int j = 0; j < probes; ++j) {
++                float u = (float(j) + shift) / float(probes);
++                float t = mix(marchMin, marchMax, u);
++                float a = clamp((t - 7.0) / 168.0, 0.0, 1.0);
++                vec3 at = start + pc.light.xyz * t + side * (fract(shift * 7.0 + float(j) * 0.618034) - 0.5) * (5.0 + 0.13 * t);
++                if (at.z <= 0.0) continue;
++                float figWeight = 0.0;
++                float standIn = 0.0;
++                for (int i = 0; i < figureCount; ++i) {
++                    vec3 d = at - figures.list[i].centreWeight.xyz;
++                    vec3 ext = figures.list[i].extentPad.xyz;
++                    float dz = dot(d, axisZ);
++                    if (dz < -ext.z - 4.0 || dz > ext.z + 6.0) continue;
++                    float dx = dot(d, axisX);
++                    float dy = dot(d, axisY);
++                    float rOut = length(vec2(dx / (ext.x + 8.0), dy / (ext.y + 8.0)));
++                    if (rOut >= 1.0) continue;
++                    float rIn = length(vec2(dx / max(ext.x, 1.0), dy / max(ext.y, 1.0)));
++                    float border = rIn <= 1.0 ? 1.0 : 1.0 - smoothstep(0.0, 1.0, (rIn - 1.0) / max(rIn - rOut, 1e-5));
++                    float w = figures.list[i].centreWeight.w;
++                    figWeight = max(figWeight, w * border);
++                    standIn = max(standIn, w * (1.0 - smoothstep(0.55, 0.95, rIn)));
+                 }
+-                if (out_.y != 0) {
+-                    int sy = out_.y > 0 ? -4 : 4;
+-                    float qy = texelFetch(halfDepth, (inside + ivec2(0, sy)) / 2, 0).r;
+-                    float dy = qy - edge;
+-                    float wy = qy > 0.0 ? 1.0 - smoothstep(limLo.y, limHi.y, abs(dy)) : 0.0;
+-                    grad.y = (dy / float(sy)) * wy;
+-                    planeConf *= wy;
++                if (figWeight <= 0.0) continue;
++                float heightFade = 1.0 - 0.45 * a;
++                if (at.z < 1.0) {
++                    coverage = max(coverage, standIn * heightFade);
++                    continue;
+                 }
+-                oq = edge + dot(grad, vec2(out_));
+-                if (oq <= 0.25 * edge) continue;
+-                extrapFade = smoothstep(0.25 * edge, 0.45 * edge, oq) * (1.0 - smoothstep(2.2 * edge, 3.0 * edge, oq));
+-                if (extrapFade <= 0.0) continue;
+-            }
+-            float front = at.z - 1.0 / oq;
+-            if (front < 1.0 || front > thick) continue;
+-            // Nothing small on the ground throws a shadow (papers, wires, rubble): what is hit has to reach knee height,
+-            // either here or right above.
+-            vec3 hit = vec3((vec2(pos) + 0.5 - 0.5 * vec2(pc.image.xy)) * invFocal, 1.0) / oq;
+-            float height = dot(hit - start, pc.up.xyz);
+-            // Outside of the picture only what is seen to be tall at its edge counts.
+-            if (past > 0.0) height = min(height, dot(vec3((vec2(inside) + 0.5 - 0.5 * vec2(pc.image.xy)) * invFocal, 1.0) / edge - start, pc.up.xyz));
+-            float tall = smoothstep(20.0, 26.0, height);
+-            if (past > 0.0) {
+-                tall *= planeConf * extrapFade;
+-                if (tall <= 0.0) continue;
+-                // How tall the thing is out there can be seen where it is still in the picture: follow it level, at the
+-                // height of the hit, back over the edge. Air there means that it ends lower.
+-                vec2 limLo = 14.0 * edge * invFocal;
+-                vec2 limHi = 32.0 * edge * invFocal;
+-                if (out_.x == 0) {
+-                    float qm = inside.x >= 4 ? texelFetch(halfDepth, (inside - ivec2(4, 0)) / 2, 0).r : 0.0;
+-                    float qp = inside.x + 4 < int(pc.image.x) ? texelFetch(halfDepth, (inside + ivec2(4, 0)) / 2, 0).r : 0.0;
+-                    float dm = edge - qm, dp = qp - edge;
+-                    float wm = qm > 0.0 ? 1.0 - smoothstep(limLo.x, limHi.x, abs(dm)) : 0.0;
+-                    float wp = qp > 0.0 ? 1.0 - smoothstep(limLo.x, limHi.x, abs(dp)) : 0.0;
+-                    float am = abs(dm) / edge + 0.002, ap = abs(dp) / edge + 0.002;
+-                    float km = wm / (am * am), kp = wp / (ap * ap);
+-                    float ksum = km + kp;
+-                    grad.x = ksum > 0.0 ? ((km * dm + kp * dp) / ksum) * 0.25 : 0.0;
+-                    tall *= max(wm, wp);
+-                } else if (out_.y == 0) {
+-                    float qm = inside.y >= 4 ? texelFetch(halfDepth, (inside - ivec2(0, 4)) / 2, 0).r : 0.0;
+-                    float qp = inside.y + 4 < int(pc.image.y) ? texelFetch(halfDepth, (inside + ivec2(0, 4)) / 2, 0).r : 0.0;
+-                    float dm = edge - qm, dp = qp - edge;
+-                    float wm = qm > 0.0 ? 1.0 - smoothstep(limLo.y, limHi.y, abs(dm)) : 0.0;
+-                    float wp = qp > 0.0 ? 1.0 - smoothstep(limLo.y, limHi.y, abs(dp)) : 0.0;
+-                    float am = abs(dm) / edge + 0.002, ap = abs(dp) / edge + 0.002;
+-                    float km = wm / (am * am), kp = wp / (ap * ap);
+-                    float ksum = km + kp;
+-                    grad.y = ksum > 0.0 ? ((km * dm + kp * dp) / ksum) * 0.25 : 0.0;
+-                    tall *= max(wm, wp);
++                vec2 fpos = at.xy / (at.z * invFocal) + 0.5 * vec2(pc.image.xy);
++                float edgeDist = min(min(fpos.x, float(pc.image.x) - fpos.x),
++                                     min(fpos.y, float(pc.image.y) - fpos.y));
++                if (edgeDist <= 0.0) {
++                    coverage = max(coverage, standIn * heightFade);
++                    continue;
+                 }
+-                if (tall <= 0.0) continue;
+-                vec2 mid = vec2(inside) + 0.5 - 0.5 * vec2(pc.image.xy);
+-                vec3 plane = vec3(grad / invFocal, edge - dot(grad, mid));
+-                vec3 along = cross(plane, pc.up.xyz);
+-                float wallness = dot(along, along) / max(dot(plane, plane), 1e-20);
+-                tall *= smoothstep(0.10, 0.35, wallness);
+-                if (tall <= 0.0) continue;
+-                along = normalize(along);
+-                // Intersect the level line along the wall with the inset picture frustum.
+-                vec2 r = (0.5 * vec2(pc.image.xy) - 4.0) * invFocal;
+-                vec4 fa = vec4(hit.x + r.x * hit.z, r.x * hit.z - hit.x,
+-                               hit.y + r.y * hit.z, r.y * hit.z - hit.y);
+-                vec4 fb = vec4(along.x + r.x * along.z, r.x * along.z - along.x,
+-                               along.y + r.y * along.z, r.y * along.z - along.y);
+-                bvec4 smallB = lessThan(abs(fb), vec4(1e-6));
+-                vec4 ft = -fa / mix(fb, vec4(1.0), smallB);
+-                vec4 lo = mix(vec4(-1e9), ft, greaterThan(fb, vec4(1e-6)));
+-                lo = mix(lo, mix(vec4(-1e9), vec4(2e9), lessThan(fa, vec4(0.0))), smallB);
+-                vec4 hi = mix(vec4(1e9), ft, lessThan(fb, vec4(-1e-6)));
+-                float sMin = max(max(lo.x, lo.y), max(lo.z, lo.w));
+-                float sMax = min(min(hi.x, hi.y), min(hi.z, hi.w));
+-                if (along.z > 1e-6)       sMin = max(sMin, (1.0 - hit.z) / along.z);
+-                else if (along.z < -1e-6) sMax = min(sMax, (1.0 - hit.z) / along.z);
+-                else if (hit.z < 1.0)     sMin = 2e9;
+-                if (sMin < sMax) {
+-                    float s = clamp(0.0, sMin, sMax);
+-                    vec3 seen = hit + along * s;
+-                    float chordFade = smoothstep(0.0, 0.04, (sMax - sMin) / max(seen.z, 1.0));
+-                    float walkFade = 1.0 - smoothstep(1.8, 3.2, abs(s) / max(hit.z, 1.0));
+-                    float nearFade = smoothstep(1.0, 20.0, seen.z);
+-                    tall *= chordFade * walkFade * nearFade;
+-                    if (tall <= 0.0) continue;
+-                    ivec2 spot = clamp(ivec2(floor(seen.xy / (seen.z * invFocal) + 0.5 * vec2(pc.image.xy))), ivec2(0), ivec2(pc.image.xy) - 1);
+-                    float sq = texelFetch(halfDepth, spot / 2, 0).r;
+-                    float tol = clamp(4.0 + 0.008 * seen.z, 4.0, 14.0);
+-                    tall *= sq > 0.0 ? smoothstep(-2.2 * tol, -tol, seen.z - 1.0 / sq) : 0.0;
+-                } else {
+-                    tall = 0.0;
++                ivec2 pos = clamp(ivec2(floor(fpos)), ivec2(0), ivec2(pc.image.xy) - 1);
++                float picHit = 0.0;
++                float oq = texelFetch(halfDepth, pos / 2, 0).r;
++                if (oq > 0.0) {
++                    float front = at.z - 1.0 / oq;
++                    if (front >= 1.0 && front <= thick) {
++                        // Nothing small on the ground throws a shadow (papers, wires, rubble): what is hit has to reach knee height,
++                        // either here or right above.
++                        vec3 hit = vec3((vec2(pos) + 0.5 - 0.5 * vec2(pc.image.xy)) * invFocal, 1.0) / oq;
++                        float height = dot(hit - start, pc.up.xyz);
++                        float tall = smoothstep(20.0, 26.0, height);
++                        if (tall < 1.0) {
++                            vec3 over = hit + pc.up.xyz * (26.0 - height);
++                            ivec2 above = ivec2(over.xy / (over.z * invFocal) + 0.5 * vec2(pc.image.xy));
++                            if (over.z < 1.0 || any(lessThan(above, ivec2(0))) || any(greaterThanEqual(above, ivec2(pc.image.xy)))) {
++                                tall = 1.0;
++                            } else {
++                                float aq = texelFetch(halfDepth, above / 2, 0).r;
++                                float gap = aq > 0.0 ? over.z - 1.0 / aq : -1e6;
++                                tall = max(tall, smoothstep(-14.0, -8.0, gap) * (1.0 - smoothstep(0.8 * thick, thick, gap)));
++                            }
++                        }
++                        picHit = tall * smoothstep(1.0, 4.0, front) * (1.0 - smoothstep(0.8 * thick, thick, front)) * figWeight;
++                    }
+                 }
++                float edgeBlend = 1.0 - smoothstep(0.0, 24.0, edgeDist);
++                // Ends softly towards the head instead of a cut.
++                coverage = max(coverage, max(picHit, standIn * edgeBlend) * heightFade);
+             }
+-            if (past == 0.0 && tall < 1.0) {
+-                vec3 over = hit + pc.up.xyz * (26.0 - height);
+-                ivec2 above = ivec2(over.xy / (over.z * invFocal) + 0.5 * vec2(pc.image.xy));
+-                if (over.z < 1.0 || any(lessThan(above, ivec2(0))) || any(greaterThanEqual(above, ivec2(pc.image.xy)))) continue;
+-                float aq = texelFetch(halfDepth, above / 2, 0).r;
+-                float gap = aq > 0.0 ? over.z - 1.0 / aq : -1e6;
+-                tall = max(tall, smoothstep(-14.0, -8.0, gap) * (1.0 - smoothstep(0.8 * thick, thick, gap)));
+-            }
+-            // Ends softly towards the head instead of a cut.
+-            coverage = max(coverage, tall * smoothstep(1.0, 4.0, front) * (1.0 - smoothstep(0.8 * thick, thick, front))
+-                                   * (1.0 - 0.45 * a) * (1.0 - smoothstep(0.6, 1.0, past)));
+         }
+     }
+-#else
+-    if (ground * reach > 0.0) {
+-        vec2 scale = min(vec2(160.0), span * q / invFocal);
+-        for (int j = 0; j < probes; ++j) {
+-            // Fixed pattern, shared by every frame. Stagger within
+-            // the existing blur footprint to soften narrow contacts.
+-            float a = (float(j) + 0.5) / float(probes);
+-            float b = fract(float(j) * 0.618034 + 0.2);
+-            vec2 dir = vec2((b - 0.5) * 1.3, -0.15 - 0.85 * a);
+-            float turn = float(kOrder[(dst.y & 3)*4 + (dst.x & 3)]) - 7.5;
+-            dir.x += turn * 0.04;
+-            float angle = steep * (fract(float(j) * 0.618034 + (turn + 7.5) / 16.0) * 6.283185 - 3.141593);
+-            dir = mat2(cos(angle), sin(angle), -sin(angle), cos(angle)) * dir;
+-            ivec2 off = ivec2(round(dir * scale * 0.5)) * 2;
+-            ivec2 pos = p + off;
+-            if (any(lessThan(pos, ivec2(0))) || any(greaterThanEqual(pos, ivec2(pc.image.xy)))) continue;
+-            float oq = texelFetch(halfDepth, pos / 2, 0).r;
+-            if (oq <= 0.0) continue;
+-            float oz = 1.0 / oq;
+-            vec3 diff = ray * (oz - z);
+-            diff.xy += vec2(off) * invFocal * oz;
+-            float h = dot(normal, diff);
+-            float dist = length(diff - normal * h);
+-            if (h > high && oz < z) ++unseen;
+-            coverage += smoothstep(6.0, 12.0, h) * (1.0 - smoothstep(low, high, h))
+-                      * (1.0 - smoothstep(0.22 * span, span, dist));
+-        }
+-    }
+-#endif
+     // A receiver on a figure is no ground: what lies in front of it (or beside it at the edge of the picture) has to
+     // continue its plane. Reciprocal depth is linear across the picture on a plane.
+     float flatness = 1.0;
+@@ -571,7 +544,6 @@ void main() {
+             if (max(q1, q2) * (z - 30.0) < 1.0) flatness = 1.0 - smoothstep(2.0, 6.0, abs(2.0 * q1 - q2 - q) * z * z);
+         }
+     }
+-#if CONTACT_LEVEL >= 2
+     // The picture below may be the thing that casts the shadow: ground that goes on above is as good.
+     if (coverage > 0.0 && flatness < 1.0) {
+         int d = 2 * int(clamp(4.0 * q / invFocal.y, 3.0, 14.0));
+@@ -580,14 +552,9 @@ void main() {
+             flatness = max(flatness, 1.0 - smoothstep(2.0, 6.0, abs(2.0 * q1 - q2 - q) * z * z));
+         }
+     }
+-#endif
+     // The strength is what the screen shows: the scene is still in linear light here, where the same share of the
+     // light taken away looks much weaker (75 % looks like 47 %).
+-#if CONTACT_LEVEL >= 2
+     float spot = min(coverage * strength * pc.filtering.z, 0.70);
+-#else
+-    float spot = min((1.0 - exp(-16.0 * coverage / float(max(probes - unseen, 3)))) * strength * pc.filtering.z, 0.70);
+-#endif
+     float contact = (1.0 - pow(1.0 - spot, 2.2)) * ground * reach * flatness;
+ #if CONTACT_LEVEL != 3
+     contact *= fade;
+@@ -616,6 +583,9 @@ layout(push_constant, std430) uniform Constants {
+     vec4 geometry;
+     vec4 shading;
+     vec4 filtering;
++    vec4 up;
++    vec4 light;
++    vec4 axis;
+ } pc;
+ 
+ float planeWeight(vec4 center, vec4 neighbor, vec2 deltaPixels) {
+@@ -727,6 +697,9 @@ layout(push_constant, std430) uniform Constants {
+     vec4 geometry;
+     vec4 shading;
+     vec4 filtering;
++    vec4 up;
++    vec4 light;
++    vec4 axis;
+ } pc;
+ 
+ layout(location = 0) out vec4 outColor;
+diff --git a/src/graphics/vulkan/host_ao_vulkan.inc b/src/graphics/vulkan/host_ao_vulkan.inc
+index 05a140c..6b84f6a 100644
+--- a/src/graphics/vulkan/host_ao_vulkan.inc
++++ b/src/graphics/vulkan/host_ao_vulkan.inc
+@@ -28,6 +28,15 @@ struct HostAo {
+   VkShaderModule apply_vertex = VK_NULL_HANDLE, apply_fragment = VK_NULL_HANDLE;
+   std::map<std::pair<VkRenderPass, bool>, VkPipeline> apply;
+   VkSampler sampler = VK_NULL_HANDLE;
++  static constexpr uint32_t kFigureSlots = 16;
++  VkBuffer figures_buffer = VK_NULL_HANDLE;
++  VkDeviceMemory figures_memory = VK_NULL_HANDLE;
++  uint32_t figures_memory_type = UINT32_MAX;
++  VkDeviceSize figures_memory_size = 0;
++  VkDeviceSize figures_stride = 0;
++  uint8_t* figures_mapped = nullptr;
++  uint64_t figures_submissions[kFigureSlots] = {};
++  uint32_t figures_next = 0;
+   host_ao::Constants constants = {};
+   bool tried = false, usable = false;
+   bool medium = false;
+@@ -90,6 +99,9 @@ void VulkanCommandProcessor::ShutdownHostAo() {
+     if (layout != VK_NULL_HANDLE) dfn.vkDestroyDescriptorSetLayout(device, layout, nullptr);
+   }
+   if (ao.sampler != VK_NULL_HANDLE) dfn.vkDestroySampler(device, ao.sampler, nullptr);
++  if (ao.figures_mapped) dfn.vkUnmapMemory(device, ao.figures_memory);
++  if (ao.figures_buffer != VK_NULL_HANDLE) dfn.vkDestroyBuffer(device, ao.figures_buffer, nullptr);
++  if (ao.figures_memory != VK_NULL_HANDLE) dfn.vkFreeMemory(device, ao.figures_memory, nullptr);
+   ao = HostAo();
+ }
+ 
+@@ -108,8 +120,9 @@ bool VulkanCommandProcessor::InitializeHostAo() {
+     auto size = flag("gow2_gfx_max_shadow_resolution");
+     auto density = flag("gow2_gfx_shadow_texels_per_pixel");
+     auto bias = flag("gow2_gfx_shadow_filter_quality_bias");
+-    if (size == "256" && density == "0.5" && bias == "-1") defines = "#define CONTACT_LEVEL 1\n";
+-    if (size == "512" && density == "1" && bias == "0") defines = "#define CONTACT_LEVEL 2\n";
++    // Low, and what was Medium in earlier versions.
++    if ((size == "256" && density == "0.5" && bias == "-1") || (size == "512" && density == "1" && bias == "0"))
++      defines = "#define CONTACT_LEVEL 2\n";
+     if (!defines.empty() && quality == "off") {
+       ao.medium = true;
+       defines += "#define CONTACT_ONLY\n";
+@@ -135,12 +148,28 @@ bool VulkanCommandProcessor::InitializeHostAo() {
+   VkSamplerCreateInfo sampler = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+   if (dfn.vkCreateSampler(device, &sampler, nullptr, &ao.sampler) != VK_SUCCESS) return failed("no sampler");
++  ao.figures_stride = 1024;
++  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
++          vulkan_device, ao.figures_stride * HostAo::kFigureSlots, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
++          ui::vulkan::util::MemoryPurpose::kUpload, ao.figures_buffer, ao.figures_memory, &ao.figures_memory_type,
++          &ao.figures_memory_size)) {
++    return failed("no figures buffer");
++  }
++  void* figures_mapped = nullptr;
++  if (dfn.vkMapMemory(device, ao.figures_memory, 0, VK_WHOLE_SIZE, 0, &figures_mapped) != VK_SUCCESS) {
++    return failed("no figures mapping");
++  }
++  ao.figures_mapped = static_cast<uint8_t*>(figures_mapped);
+   constexpr VkDescriptorType kBuffer = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
++  constexpr VkDescriptorType kUniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+   constexpr VkDescriptorType kStorage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+   constexpr VkDescriptorType kSampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+-  const VkDescriptorType types[HostAo::kSteps][3] = {
+-      {kBuffer, kStorage, kStorage}, {kSampled, kStorage, kSampled}, {kSampled, kStorage}, {kSampled, kSampled}};
+-  const uint32_t counts[HostAo::kSteps] = {3, 3, 2, 2};
++  const VkDescriptorType types[HostAo::kSteps][4] = {
++      {kBuffer, kStorage, kStorage},
++      {kSampled, kStorage, kSampled, kUniform},
++      {kSampled, kStorage},
++      {kSampled, kSampled}};
++  const uint32_t counts[HostAo::kSteps] = {3, 4, 2, 2};
+   const char* const sources[HostAo::kApplyStep] = {host_ao_shaders::kDepth, host_ao_shaders::kMain,
+                                                    host_ao_shaders::kBlur};
+   std::vector<uint32_t> spirv;
+@@ -148,7 +177,7 @@ bool VulkanCommandProcessor::InitializeHostAo() {
+   for (uint32_t step = 0; step < HostAo::kSteps; ++step) {
+     const VkShaderStageFlags stage =
+         step == HostAo::kApplyStep ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT;
+-    VkDescriptorSetLayoutBinding bindings[3] = {};
++    VkDescriptorSetLayoutBinding bindings[4] = {};
+     for (uint32_t i = 0; i < counts[step]; ++i) bindings[i] = {i, types[step][i], 1, stage, nullptr};
+     VkDescriptorSetLayoutCreateInfo set_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+     set_info.bindingCount = counts[step];
+@@ -243,6 +272,7 @@ bool VulkanCommandProcessor::PrepareHostAoPictures(uint32_t width, uint32_t heig
+     if (dfn.vkCreateImageView(device, &view, nullptr, &image.view) != VK_SUCCESS) return failed("no image view");
+   }
+   const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1},
++                                        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
+                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
+                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5}};
+   VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+@@ -257,6 +287,7 @@ bool VulkanCommandProcessor::PrepareHostAoPictures(uint32_t width, uint32_t heig
+   if (dfn.vkAllocateDescriptorSets(device, &allocate, ao.now.sets) != VK_SUCCESS) return failed("no descriptors");
+   // The depth copy moves in the shared memory: its place is a dynamic offset.
+   const VkDescriptorBufferInfo depth = {shared_memory_->buffer(), 0, host_ao::RequiredDepthBytes(pitch, height)};
++  const VkDescriptorBufferInfo figures = {ao.figures_buffer, 0, sizeof(host_ao::Figures)};
+   struct Use {
+     uint32_t step, binding, image;
+     bool storage;
+@@ -268,7 +299,7 @@ bool VulkanCommandProcessor::PrepareHostAoPictures(uint32_t width, uint32_t heig
+       {HostAo::kBlurStep, 1, HostAo::kFiltered, true},    {HostAo::kApplyStep, 0, HostAo::kFullDepth, false},
+       {HostAo::kApplyStep, 1, HostAo::kFiltered, false}};
+   VkDescriptorImageInfo images[std::size(uses)];
+-  VkWriteDescriptorSet writes[std::size(uses) + 1] = {};
++  VkWriteDescriptorSet writes[std::size(uses) + 2] = {};
+   for (uint32_t i = 0; i < std::size(uses); ++i) {
+     images[i] = {ao.sampler, ao.now.images[uses[i].image].view,
+                  uses[i].storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+@@ -286,6 +317,13 @@ bool VulkanCommandProcessor::PrepareHostAoPictures(uint32_t width, uint32_t heig
+   buffer.descriptorCount = 1;
+   buffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+   buffer.pBufferInfo = &depth;
++  VkWriteDescriptorSet& figures_write = writes[std::size(uses) + 1];
++  figures_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++  figures_write.dstSet = ao.now.sets[HostAo::kMainStep];
++  figures_write.dstBinding = 3;
++  figures_write.descriptorCount = 1;
++  figures_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
++  figures_write.pBufferInfo = &figures;
+   dfn.vkUpdateDescriptorSets(device, uint32_t(std::size(writes)), writes, 0, nullptr);
+   REXGPU_INFO("HOSTAO pictures for a view of {}x{}, rows of {}", width, height, pitch);
+   return true;
+@@ -313,6 +351,31 @@ void VulkanCommandProcessor::RunHostAo(uint32_t base, uint32_t pitch, uint32_t w
+     return;
+   }
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  uint32_t figures_offset = 0;
++  depth_probe::Caster casters[depth_probe::kMaxCasters];
++  const uint32_t caster_count = depth_probe::GetCasters(camera, casters);
++  host_ao::Figures figures_data;
++  const uint32_t figure_count = host_ao::MakeFigures(matrix, casters, caster_count, figures_data);
++  if (figure_count) {
++    const uint64_t completed = GetCompletedSubmission();
++    uint32_t slot = HostAo::kFigureSlots;
++    for (uint32_t i = 0; i < HostAo::kFigureSlots; ++i) {
++      const uint32_t candidate = (ao.figures_next + i) % HostAo::kFigureSlots;
++      if (ao.figures_submissions[candidate] <= completed) {
++        slot = candidate;
++        break;
++      }
++    }
++    if (slot < HostAo::kFigureSlots) {
++      figures_offset = uint32_t(slot * ao.figures_stride);
++      std::memcpy(ao.figures_mapped + figures_offset, &figures_data, sizeof(figures_data));
++      ui::vulkan::util::FlushMappedMemoryRange(vulkan_device, ao.figures_memory, ao.figures_memory_type, 0,
++                                               ao.figures_memory_size, VK_WHOLE_SIZE);
++      ao.figures_submissions[slot] = GetCurrentSubmission();
++      ao.figures_next = (slot + 1) % HostAo::kFigureSlots;
++      ao.constants.figures = float(figure_count);
++    }
++  }
+   constexpr VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+   constexpr VkPipelineStageFlags kReaders = kCompute | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+   const auto to_write = [&](HostAo::Image& image) {
+@@ -331,8 +394,11 @@ void VulkanCommandProcessor::RunHostAo(uint32_t base, uint32_t pitch, uint32_t w
+     BindExternalComputePipeline(ao.compute[step]);
+     deferred_command_buffer_.CmdVkPushConstants(ao.layouts[step], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ao.constants),
+                                                 &ao.constants);
++    const uint32_t dynamic_count = (step == HostAo::kDepthStep || step == HostAo::kMainStep) ? 1u : 0u;
++    const uint32_t dynamic_offset = step == HostAo::kDepthStep ? base : figures_offset;
+     deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, ao.layouts[step], 0, 1,
+-                                                     &ao.now.sets[step], step == HostAo::kDepthStep ? 1 : 0, &base);
++                                                     &ao.now.sets[step], dynamic_count,
++                                                     dynamic_count ? &dynamic_offset : nullptr);
+     SetDispatchSource(DispatchSource::kOther);
+     deferred_command_buffer_.CmdVkDispatch(host_ao::Groups(across), host_ao::Groups(down), 1);
+     PassTimingDispatchRecorded();

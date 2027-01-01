@@ -4,6 +4,7 @@
 #include "gow2_dev_cheats.h"
 
 #include "gow2_engine_tick.h"
+#include "gow2_test_switches.h"
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -69,7 +70,7 @@ void ApplyDevCheatsOnce(const PPCContext&, uint8_t* base) {
   static bool done = false;
   if (done) return;
   done = true;
-  if (!REXCVAR_GET(gow2_dev_cheats)) return;
+  if (!kTestSwitches || !REXCVAR_GET(gow2_dev_cheats)) return;
   PatchGroup group = script_patch::DevCheatsGroup();
   // the row never grows
   const script_patch::GuestAlloc alloc = [](uint32_t) { return 0u; };

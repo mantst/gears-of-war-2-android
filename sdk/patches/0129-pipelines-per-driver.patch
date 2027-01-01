@@ -1,0 +1,139 @@
+diff --git a/include/rex/graphics/vulkan/pipeline_cache_file.h b/include/rex/graphics/vulkan/pipeline_cache_file.h
+index 87e5f98..62ed0fa 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache_file.h
++++ b/include/rex/graphics/vulkan/pipeline_cache_file.h
+@@ -1,10 +1,18 @@
+ #pragma once
+-// File format of the Android driver pipeline cache (<title>.vkpc beside the shader storage): a
++// File format of the Android driver pipeline cache (<title>.<driver>.vkpc beside the shader storage): a
+ // header naming the device and driver, then the VkPipelineCache data. Pure, for host unit tests.
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <utility>
+ #include <vector>
+ 
+ #ifndef XXH_INLINE_ALL
+@@ -158,4 +166,62 @@ inline Unwrapped Unwrap(const uint8_t* file, size_t file_size, const DeviceIdent
+   return {LoadStatus::kOk, kHeaderSize, size};
+ }
+ 
++// Drivers cannot use each other's data, so each has a file of its own: <title>.<driver>.vkpc.
++inline std::string FileName(std::string_view title, const DeviceIdentity& device) {
++  uint8_t bytes[28];
++  WriteLittleEndian(bytes, device.vendor_id);
++  WriteLittleEndian(bytes + 4, device.device_id);
++  WriteLittleEndian(bytes + 8, device.driver_version);
++  std::memcpy(bytes + 12, device.pipeline_cache_uuid, 16);
++  char driver[24];
++  std::snprintf(driver, sizeof(driver), ".%016llx.vkpc", (unsigned long long)HashData(bytes, sizeof(bytes)));
++  return std::string(title) + driver;
++}
++
++// The file of this driver in the directory. Gives the single file of earlier versions (<title>.vkpc) the name of its
++// driver, and removes all but the files of the last `keep` drivers used, this one included.
++inline std::filesystem::path ChooseFile(const std::filesystem::path& directory, std::string_view title,
++                                        const DeviceIdentity& device, size_t keep) {
++  std::error_code error;
++  const std::filesystem::path old_path = directory / (std::string(title) + ".vkpc");
++  if (std::filesystem::exists(old_path, error)) {
++    uint8_t header[kHeaderSize] = {};
++    std::ifstream old_file(old_path, std::ios::binary);
++    const bool read = bool(old_file.read(reinterpret_cast<char*>(header), sizeof(header)));
++    old_file.close();
++    if (read && ReadLittleEndian<uint32_t>(header) == kMagic) {
++      DeviceIdentity old_device;
++      old_device.vendor_id = ReadLittleEndian<uint32_t>(header + 8);
++      old_device.device_id = ReadLittleEndian<uint32_t>(header + 12);
++      old_device.driver_version = ReadLittleEndian<uint32_t>(header + 16);
++      std::memcpy(old_device.pipeline_cache_uuid, header + 24, 16);
++      const std::filesystem::path new_path = directory / FileName(title, old_device);
++      if (!std::filesystem::exists(new_path, error)) {
++        std::filesystem::rename(old_path, new_path, error);
++      }
++    }
++    std::filesystem::remove(old_path, error);
++  }
++
++  const std::filesystem::path path = directory / FileName(title, device);
++  if (std::filesystem::exists(path, error)) {
++    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), error);
++  }
++  const std::string name = path.filename().string();
++  std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> others;
++  for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
++    const std::string other = it->path().filename().string();
++    std::error_code time_error;
++    if (other.size() == name.size() && other != name && other.compare(0, title.size() + 1, name, 0, title.size() + 1) == 0 &&
++        other.ends_with(".vkpc")) {
++      others.emplace_back(it->last_write_time(time_error), it->path());
++    }
++  }
++  std::sort(others.begin(), others.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++  for (size_t i = keep ? keep - 1 : 0; i < others.size(); ++i) {
++    std::filesystem::remove(others[i].second, error);
++  }
++  return path;
++}
++
+ }  // namespace rex::graphics::vulkan::pipeline_cache_file
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index c3b3413..4b6a0eb 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -107,7 +107,7 @@ REXCVAR_DEFINE_INT32(vulkan_fast_shader_math, REX_PHONE_DEFAULT(3, 0), "GPU/Vulk
+ #if REX_PLATFORM_ANDROID || REX_PLATFORM_WIN32 || REX_PLATFORM_LINUX
+ REXCVAR_DEFINE_BOOL(
+     vulkan_pipeline_cache_file, true, "GPU/Vulkan",
+-    "Keep the driver's compiled pipelines in <title>.vkpc beside the shader storage and give them "
++    "Keep each driver's compiled pipelines in <title>.<driver>.vkpc beside the shader storage and give them "
+     "back to the driver at the next launch, so the stored pipelines are not compiled again at "
+     "every boot")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -795,7 +795,9 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   }
+ 
+ #if REX_PLATFORM_ANDROID || REX_PLATFORM_WIN32 || REX_PLATFORM_LINUX
+-  OpenAndroidPipelineCache(shader_storage_shareable_root / fmt::format("{:08X}.vkpc", title_id));
++  // Three, so that trying out drivers does not mean building everything again at each change.
++  OpenAndroidPipelineCache(pipeline_cache_file::ChooseFile(
++      shader_storage_shareable_root, fmt::format("{:08X}", title_id), GetAndroidDeviceIdentity(), 3));
+ #endif
+ 
+   bool edram_fragment_shader_interlock =
+@@ -814,6 +816,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   const size_t pipeline_storage_description_size =
+       PipelineDescription::GetStorageSize(specialize_texture_signs_);
+   const size_t pipeline_storage_record_size = GetPipelineStorageRecordSize();
++  // Including those this device cannot create.
++  size_t pipeline_storage_valid_count = 0;
+   pipeline_storage_file_ = rex::filesystem::OpenFile(pipeline_storage_file_path, "a+b");
+   if (!pipeline_storage_file_) {
+     REXGPU_ERROR(
+@@ -888,6 +892,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+               pipeline_stored_description.description.pixel_shader_modification);
+         }
+       }
++      pipeline_storage_valid_count = pipeline_storage_read_count;
+       pipeline_stored_descriptions.resize(pipeline_storage_kept_count);
+       if (pipeline_storage_skipped_unsupported_count || pipeline_storage_skipped_corrupted_count) {
+         REXGPU_INFO(
+@@ -1103,8 +1108,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   rex::filesystem::TruncateStdioFile(
+       pipeline_storage_file_,
+       uint64_t(sizeof(pipeline_storage_file_header) +
+-               pipeline_storage_record_size * pipeline_stored_descriptions.size()));
+-  if (pipeline_stored_descriptions.empty()) {
++               pipeline_storage_record_size * pipeline_storage_valid_count));
++  if (!pipeline_storage_valid_count) {
+     rex::filesystem::TruncateStdioFile(pipeline_storage_file_, 0);
+     pipeline_storage_file_header.magic = pipeline_storage_magic;
+     pipeline_storage_file_header.magic_api = pipeline_storage_magic_api;

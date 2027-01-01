@@ -1,0 +1,629 @@
+diff --git a/include/rex/graphics/vulkan/direct_copy_bands.h b/include/rex/graphics/vulkan/direct_copy_bands.h
+new file mode 100644
+index 0000000..e55ceaf
+--- /dev/null
++++ b/include/rex/graphics/vulkan/direct_copy_bands.h
+@@ -0,0 +1,79 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++#include <rex/graphics/vulkan/direct_copy_plan.h>
++
++namespace rex::graphics::vulkan {
++
++// Counts covered tiles per row from the first tile of the dumped span to find whole top rows.
++class DirectCopyRows {
++ public:
++  void Reset(uint32_t rows, uint32_t row_length) {
++    row_length_ = row_length;
++    counts_.assign(rows, 0);
++  }
++
++  void Add(uint32_t first_tile, uint32_t width, uint32_t height, uint32_t pitch_tiles) {
++    if (!pitch_tiles) {
++      return;
++    }
++    const uint32_t first_row = first_tile / pitch_tiles;
++    if (first_row >= counts_.size()) {
++      return;
++    }
++    const uint32_t end_row = first_row + std::min(height, uint32_t(counts_.size()) - first_row);
++    for (uint32_t row = first_row; row < end_row; ++row) {
++      counts_[row] += width;
++    }
++  }
++
++  uint32_t WholeRowsFromTop() const {
++    uint32_t rows = 0;
++    while (rows < counts_.size() && counts_[rows] >= row_length_) {
++      ++rows;
++    }
++    return rows;
++  }
++
++ private:
++  std::vector<uint32_t> counts_;
++  uint32_t row_length_ = 0;
++};
++
++struct DirectCopyRest {
++  uint32_t rows_skipped;
++  uint32_t top_height;
++  uint32_t edram_base_add;
++  uint32_t dest_base_add;
++  uint32_t dest_offset_y;
++  uint32_t height;
++};
++
++// Splits a copy after whole_rows tile rows so the upper band goes directly and the rest uses the EDRAM buffer.
++inline bool SplitDirectCopy(const DirectCopyArea& area, uint32_t whole_rows, uint32_t pitch_tiles,
++                            uint32_t tile_height, uint32_t dest_pitch, uint32_t dest_bytes_per_pixel,
++                            DirectCopyRest& rest_out) {
++  if (whole_rows < 4 || !tile_height) {
++    return false;
++  }
++  const uint32_t first_tile_row = area.top / tile_height;
++  const uint32_t split = (first_tile_row + whole_rows) * tile_height - area.top;
++  if (split >= area.height || (split % 8) != 0 || ((area.height - split) % 8) != 0) {
++    return false;
++  }
++  const uint32_t y = area.dest_y + split;
++  rest_out.rows_skipped = whole_rows;
++  rest_out.top_height = split;
++  // The rest starts at the top of a tile row, so its own EDRAM y offset is 0.
++  rest_out.edram_base_add = (first_tile_row + whole_rows) * pitch_tiles;
++  // Tiled textures repeat every 32 rows, and the shader offset field only holds a few bits.
++  rest_out.dest_base_add = (y & ~31u) * dest_pitch * dest_bytes_per_pixel;
++  rest_out.dest_offset_y = y & 31u;
++  rest_out.height = area.height - split;
++  return true;
++}
++
++}  // namespace rex::graphics::vulkan
+diff --git a/include/rex/graphics/vulkan/direct_copy_plan.h b/include/rex/graphics/vulkan/direct_copy_plan.h
+new file mode 100644
+index 0000000..8cf60c2
+--- /dev/null
++++ b/include/rex/graphics/vulkan/direct_copy_plan.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace rex::graphics::vulkan {
++
++// The area a copy reads, in pixels from the first EDRAM tile it starts in, and where it goes.
++struct DirectCopyArea {
++  uint32_t left, top, width, height;
++  uint32_t dest_x, dest_y;
++};
++
++// Whole tiles owned by one render target, counted from the same first tile.
++struct DirectCopyTiles {
++  uint32_t first, width, height;
++};
++
++struct DirectCopyPart {
++  uint32_t source_x, source_y, dest_x, dest_y, width, height;
++};
++
++enum class DirectCopyPartResult { kCopy, kNothing, kUnsupported };
++
++// The part of the copy inside the tiles, and where it is in the render target. The render target and the copy have the
++// same number of tiles in a row.
++inline DirectCopyPartResult PlanDirectCopyPart(const DirectCopyArea& area, const DirectCopyTiles& tiles,
++                                               uint32_t area_base_tile, uint32_t source_base_tile, uint32_t pitch_tiles,
++                                               uint32_t tile_width, uint32_t tile_height, DirectCopyPart& part_out) {
++  if (area_base_tile + tiles.first < source_base_tile) {
++    return DirectCopyPartResult::kUnsupported;
++  }
++  const uint32_t tile_x = tiles.first % pitch_tiles, tile_y = tiles.first / pitch_tiles;
++  const uint32_t source_tile = area_base_tile + tiles.first - source_base_tile;
++  const uint32_t source_tile_x = source_tile % pitch_tiles, source_tile_y = source_tile / pitch_tiles;
++  if (tile_x + tiles.width > pitch_tiles || source_tile_x + tiles.width > pitch_tiles) {
++    return DirectCopyPartResult::kUnsupported;
++  }
++  const uint32_t x0 = std::max(area.left, tile_x * tile_width), y0 = std::max(area.top, tile_y * tile_height);
++  const uint32_t x1 = std::min(area.left + area.width, (tile_x + tiles.width) * tile_width);
++  const uint32_t y1 = std::min(area.top + area.height, (tile_y + tiles.height) * tile_height);
++  if (x0 >= x1 || y0 >= y1) {
++    return DirectCopyPartResult::kNothing;
++  }
++  part_out.source_x = source_tile_x * tile_width + (x0 - tile_x * tile_width);
++  part_out.source_y = source_tile_y * tile_height + (y0 - tile_y * tile_height);
++  part_out.dest_x = area.dest_x + (x0 - area.left);
++  part_out.dest_y = area.dest_y + (y0 - area.top);
++  part_out.width = x1 - x0;
++  part_out.height = y1 - y0;
++  return DirectCopyPartResult::kCopy;
++}
++
++}  // namespace rex::graphics::vulkan
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index aa04ac9..5cede62 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -21,6 +21,7 @@
+ 
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/pipeline/render_target/cache.h>
++#include <rex/graphics/vulkan/direct_copy_bands.h>
+ #include <rex/graphics/vulkan/shared_memory.h>
+ #include <rex/graphics/vulkan/texture_cache.h>
+ #include <rex/graphics/xenos.h>
+@@ -960,6 +961,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   std::unordered_map<uint32_t, VkPipeline> direct_copy_pipelines_;
+   // Of the copy being recorded.
+   std::vector<DirectCopy> direct_copies_;
++  DirectCopyRows direct_copy_rows_;
++  DirectCopyRest direct_copy_rest_ = {};
++  bool direct_copy_split_ = false;
+   VkPipeline direct_copy_pipeline_ = VK_NULL_HANDLE;
+   bool direct_copy_depth_ = false;
+   bool direct_copy_dest_64bpp_ = false;
+diff --git a/src/graphics/vulkan/direct_copy_plan.h b/src/graphics/vulkan/direct_copy_plan.h
+deleted file mode 100644
+index 8cf60c2..0000000
+--- a/src/graphics/vulkan/direct_copy_plan.h
++++ /dev/null
+@@ -1,54 +0,0 @@
+-#pragma once
+-
+-#include <algorithm>
+-#include <cstdint>
+-
+-namespace rex::graphics::vulkan {
+-
+-// The area a copy reads, in pixels from the first EDRAM tile it starts in, and where it goes.
+-struct DirectCopyArea {
+-  uint32_t left, top, width, height;
+-  uint32_t dest_x, dest_y;
+-};
+-
+-// Whole tiles owned by one render target, counted from the same first tile.
+-struct DirectCopyTiles {
+-  uint32_t first, width, height;
+-};
+-
+-struct DirectCopyPart {
+-  uint32_t source_x, source_y, dest_x, dest_y, width, height;
+-};
+-
+-enum class DirectCopyPartResult { kCopy, kNothing, kUnsupported };
+-
+-// The part of the copy inside the tiles, and where it is in the render target. The render target and the copy have the
+-// same number of tiles in a row.
+-inline DirectCopyPartResult PlanDirectCopyPart(const DirectCopyArea& area, const DirectCopyTiles& tiles,
+-                                               uint32_t area_base_tile, uint32_t source_base_tile, uint32_t pitch_tiles,
+-                                               uint32_t tile_width, uint32_t tile_height, DirectCopyPart& part_out) {
+-  if (area_base_tile + tiles.first < source_base_tile) {
+-    return DirectCopyPartResult::kUnsupported;
+-  }
+-  const uint32_t tile_x = tiles.first % pitch_tiles, tile_y = tiles.first / pitch_tiles;
+-  const uint32_t source_tile = area_base_tile + tiles.first - source_base_tile;
+-  const uint32_t source_tile_x = source_tile % pitch_tiles, source_tile_y = source_tile / pitch_tiles;
+-  if (tile_x + tiles.width > pitch_tiles || source_tile_x + tiles.width > pitch_tiles) {
+-    return DirectCopyPartResult::kUnsupported;
+-  }
+-  const uint32_t x0 = std::max(area.left, tile_x * tile_width), y0 = std::max(area.top, tile_y * tile_height);
+-  const uint32_t x1 = std::min(area.left + area.width, (tile_x + tiles.width) * tile_width);
+-  const uint32_t y1 = std::min(area.top + area.height, (tile_y + tiles.height) * tile_height);
+-  if (x0 >= x1 || y0 >= y1) {
+-    return DirectCopyPartResult::kNothing;
+-  }
+-  part_out.source_x = source_tile_x * tile_width + (x0 - tile_x * tile_width);
+-  part_out.source_y = source_tile_y * tile_height + (y0 - tile_y * tile_height);
+-  part_out.dest_x = area.dest_x + (x0 - area.left);
+-  part_out.dest_y = area.dest_y + (y0 - area.top);
+-  part_out.width = x1 - x0;
+-  part_out.height = y1 - y0;
+-  return DirectCopyPartResult::kCopy;
+-}
+-
+-}  // namespace rex::graphics::vulkan
+diff --git a/src/graphics/vulkan/direct_copy_vulkan.inc b/src/graphics/vulkan/direct_copy_vulkan.inc
+index 32e56a6..b857815 100644
+--- a/src/graphics/vulkan/direct_copy_vulkan.inc
++++ b/src/graphics/vulkan/direct_copy_vulkan.inc
+@@ -4,6 +4,7 @@ namespace {
+ 
+ constexpr int32_t kDirectCopyToMemory = 1;
+ constexpr int32_t kDirectCopyFillOutdatedTextures = 2;
++constexpr int32_t kDirectCopyTopRows = 4;
+ 
+ struct DirectCopyConstants {
+   int32_t source_offset[2];
+@@ -85,10 +86,21 @@ uvec2 LoadBits(ivec2 at) {
+ #elif SOURCE == 0
+   uvec4 c = uvec4(texelFetch(source, at, 0) * 255.0 + 0.5);
+   return uvec2(c.r | (c.g << 8) | (c.b << 16) | (c.a << 24), 0u);
++#elif SOURCE == 2
++  uvec4 c = uvec4(texelFetch(source, at, 0) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5);
++  return uvec2(c.r | (c.g << 10) | (c.b << 20) | (c.a << 30), 0u);
+ #elif SOURCE == 3
+   vec4 c = texelFetch(source, at, 0);
+   float a = c.a > 0.0 ? min(c.a, 1.0) : 0.0;
+   return uvec2(Pack7e3(c.r) | (Pack7e3(c.g) << 10) | (Pack7e3(c.b) << 20) | (uint(a * 3.0 + 0.5) << 30), 0u);
++#elif SOURCE == 4
++#if SOURCE_UINT
++  uvec4 c = texelFetch(source, at, 0);
++  return uvec2(c.r | (c.g << 16), 0u);
++#else
++  ivec2 c = ivec2(roundEven(clamp(texelFetch(source, at, 0).rg, -1.0, 1.0) * 32767.0));
++  return uvec2((uint(c.r) & 0xFFFFu) | ((uint(c.g) & 0xFFFFu) << 16), 0u);
++#endif
+ #elif SOURCE_UINT
+   uvec4 c = texelFetch(source, at, 0);
+   return uvec2(c.r | (c.g << 16), c.b | (c.a << 16));
+@@ -99,9 +111,15 @@ uvec2 LoadBits(ivec2 at) {
+ }
+ 
+ vec4 Unpack(uvec2 bits) {
+-#if SOURCE == 3
++#if SOURCE == 2
++  return vec4(bits.x & 0x3FFu, (bits.x >> 10) & 0x3FFu, (bits.x >> 20) & 0x3FFu, bits.x >> 30) *
++         vec4(1.0 / 1023.0, 1.0 / 1023.0, 1.0 / 1023.0, 1.0 / 3.0);
++#elif SOURCE == 3
+   return vec4(Unpack7e3(bits.x & 0x3FFu), Unpack7e3((bits.x >> 10) & 0x3FFu), Unpack7e3((bits.x >> 20) & 0x3FFu),
+               float(bits.x >> 30) * (1.0 / 3.0));
++#elif SOURCE == 4
++  ivec2 s = ivec2(int(bits.x << 16) >> 16, int(bits.x) >> 16);
++  return vec4(max(vec2(-1.0), vec2(s) * (32.0 / 32767.0)), 0.0, 0.0);
+ #else
+   return vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y));
+ #endif
+@@ -118,6 +136,9 @@ uvec2 LoadPixel(ivec2 at) {
+   bits = uvec2(packHalf2x16(color.rg), packHalf2x16(color.ba));
+ #elif DEST == 31
+   bits = uvec2(packHalf2x16(color.rg), 0u);
++#elif DEST == 25
++  uvec2 c = uvec2(clamp(color.rg, 0.0, 1.0) * 65535.0 + 0.5);
++  bits = uvec2(c.r | (c.g << 16), 0u);
+ #elif DEST == 7
+   uvec4 c = uvec4(clamp(color, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5);
+   bits = uvec2(c.r | (c.g << 10) | (c.b << 20) | (c.a << 30), 0u);
+@@ -127,7 +148,7 @@ uvec2 LoadPixel(ivec2 at) {
+ #endif
+ #elif SWAP && SOURCE == 0
+   bits.x = (bits.x & 0xFF00FF00u) | ((bits.x & 0xFFu) << 16) | ((bits.x >> 16) & 0xFFu);
+-#elif SWAP && SOURCE == 3
++#elif SWAP && (SOURCE == 2 || SOURCE == 3)
+   bits.x = (bits.x & 0xC00FFC00u) | ((bits.x & 0x3FFu) << 20) | ((bits.x >> 20) & 0x3FFu);
+ #endif
+   return uvec2(SwapEndian(bits.x), SwapEndian(bits.y));
+@@ -153,7 +174,7 @@ void main() {
+ 
+ const char* const kDirectCopyReasons[] = {"copied directly", "resolution scale", "kind of copy", "format",
+                                           "endian or array", "no owner",         "other format", "layout",
+-                                          "not whole",       "no pipeline"};
++                                          "not whole",       "no pipeline",      "top rows"};
+ 
+ struct DirectCopyStats {
+   std::chrono::steady_clock::time_point start{};
+@@ -258,11 +279,24 @@ VkPipeline VulkanRenderTargetCache::GetDirectCopyPipeline(uint32_t source, bool
+   return pipeline;
+ }
+ 
+-// Fills direct_copies_ if the whole copy can be done from render targets.
++// Fills direct_copies_ if all or the top tile rows of the copy can be done from render targets.
+ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& resolve_info,
+                                                 draw_util::ResolveCopyShaderIndex copy_shader) {
+   direct_copies_.clear();
+-  enum : size_t { kOk, kScaled, kShader, kFormat, kEndian, kNoOwner, kOtherFormat, kLayout, kNotWhole, kPipeline };
++  direct_copy_split_ = false;
++  enum : size_t {
++    kOk,
++    kScaled,
++    kShader,
++    kFormat,
++    kEndian,
++    kNoOwner,
++    kOtherFormat,
++    kLayout,
++    kNotWhole,
++    kPipeline,
++    kTop,
++  };
+   const size_t reason = [&]() -> size_t {
+     if (IsDrawResolutionScaled()) {
+       return kScaled;
+@@ -300,11 +334,18 @@ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& re
+             return kFormat;
+           }
+           break;
++        case xenos::ColorRenderTargetFormat::k_2_10_10_10:
++          break;
+         case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+           if (!convert) {
+             return kFormat;
+           }
+           break;
++        case xenos::ColorRenderTargetFormat::k_16_16:
++          if (swap || color_rg16_draw_format_fallback_to_float_) {
++            return kFormat;
++          }
++          break;
+         case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
+         case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
+           // Swapping only happens to converted ones, and two channels have nothing to swap with.
+@@ -320,7 +361,13 @@ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& re
+           case xenos::ColorFormat::k_16_16_16_16_FLOAT:
+           case xenos::ColorFormat::k_2_10_10_10:
+           case xenos::ColorFormat::k_8_8_8_8:
+-            if (color_format == xenos::ColorRenderTargetFormat::k_16_16_FLOAT) {
++            if (color_format == xenos::ColorRenderTargetFormat::k_16_16 ||
++                color_format == xenos::ColorRenderTargetFormat::k_16_16_FLOAT) {
++              return kFormat;
++            }
++            break;
++          case xenos::ColorFormat::k_16_16:
++            if (color_format != xenos::ColorRenderTargetFormat::k_16_16) {
+               return kFormat;
+             }
+             break;
+@@ -353,30 +400,44 @@ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& re
+                                  uint32_t(resolve_info.height_div_8 << 3),
+                                  uint32_t(at.offset_x_div_8 << 3),
+                                  uint32_t(at.offset_y_div_8 << 3)};
++    direct_copy_rows_.Reset(dump_rows, dump_row_length_used);
+     uint64_t covered = 0;
++    size_t first_failure = kOk;
++    auto note_failure = [&](size_t failure) {
++      if (first_failure == kOk) {
++        first_failure = failure;
++      }
++    };
+     for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
+       auto* render_target = static_cast<VulkanRenderTarget*>(rectangle.render_target);
+       if (!render_target) {
+-        return kNoOwner;
++        note_failure(kNoOwner);
++        continue;
+       }
+       const RenderTargetKey key = render_target->key();
+       if (key.is_depth != uint32_t(is_depth) || key.msaa_samples != xenos::MsaaSamples::k1X ||
+           (is_depth ? key.resource_format != edram_info.format
+                     : xenos::GetStorageColorFormat(key.GetColorFormat()) != color_format)) {
+-        return kOtherFormat;
++        note_failure(kOtherFormat);
++        continue;
+       }
+       if (key.GetPitchTiles() != dump_pitch) {
+-        return kLayout;
++        note_failure(kLayout);
++        continue;
+       }
+       ResolveCopyDumpRectangle::Dispatch parts[ResolveCopyDumpRectangle::kMaxDispatches];
+       const uint32_t part_count = rectangle.GetDispatches(dump_pitch, dump_row_length_used, parts);
++      DirectCopy rect_copies[ResolveCopyDumpRectangle::kMaxDispatches];
++      uint32_t rect_copy_count = 0;
++      bool rect_ok = true;
+       for (uint32_t i = 0; i < part_count; ++i) {
+         DirectCopyPart part;
+         const DirectCopyPartResult result = PlanDirectCopyPart(
+             area, {dump_base - resolve_base + parts[i].offset, parts[i].width_tiles, parts[i].height_tiles},
+             resolve_base, key.base_tiles, dump_pitch, tile_width, xenos::kEdramTileHeightSamples, part);
+         if (result == DirectCopyPartResult::kUnsupported) {
+-          return kLayout;
++          rect_ok = false;
++          break;
+         }
+         if (result == DirectCopyPartResult::kNothing) {
+           continue;
+@@ -385,21 +446,72 @@ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& re
+                                  part.dest_y,   part.width,    part.height};
+         if (copy.source_x + copy.width > key.GetWidth() ||
+             copy.source_y + copy.height > GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)) {
+-          return kLayout;
++          rect_ok = false;
++          break;
+         }
+-        covered += uint64_t(copy.width) * copy.height;
+-        direct_copies_.push_back(copy);
++        rect_copies[rect_copy_count++] = copy;
++      }
++      if (!rect_ok) {
++        note_failure(kLayout);
++        continue;
++      }
++      for (uint32_t i = 0; i < rect_copy_count; ++i) {
++        covered += uint64_t(rect_copies[i].width) * rect_copies[i].height;
++        direct_copies_.push_back(rect_copies[i]);
++      }
++      for (uint32_t i = 0; i < part_count; ++i) {
++        direct_copy_rows_.Add(parts[i].offset, parts[i].width_tiles, parts[i].height_tiles, dump_pitch);
+       }
+     }
++    const uint32_t dest_pitch = resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5;
+     if (covered != uint64_t(area.width) * area.height) {
+-      return dump_rectangles_.empty() ? kNoOwner : kNotWhole;
++      const uint32_t dest_bytes_per_pixel =
++          (!is_depth && (xenos::ColorFormat(dest) == xenos::ColorFormat::k_16_16_16_16_FLOAT ||
++                         (!convert && resolve_info.color_edram_info.format_is_64bpp)))
++              ? 8u
++              : 4u;
++      // Tiles after the end are the ones at the start again: the rest couldn't be found on its own.
++      const bool wraps = dump_base + dump_rows * dump_pitch > edram_tile_count() ||
++                         dump_rows * dump_pitch > xenos::kEdramTileCount;
++      DirectCopyRest rest;
++      if (!wraps && (REXCVAR_GET(vulkan_direct_copies) & kDirectCopyTopRows) &&
++          SplitDirectCopy(area, direct_copy_rows_.WholeRowsFromTop(), dump_pitch, xenos::kEdramTileHeightSamples,
++                          dest_pitch, dest_bytes_per_pixel, rest)) {
++        const uint32_t cut_y = area.dest_y + rest.top_height;
++        uint64_t top_covered = 0;
++        size_t kept = 0;
++        for (DirectCopy& copy : direct_copies_) {
++          if (copy.dest_y >= cut_y) {
++            continue;
++          }
++          if (copy.dest_y + copy.height > cut_y) {
++            copy.height = cut_y - copy.dest_y;
++          }
++          top_covered += uint64_t(copy.width) * copy.height;
++          direct_copies_[kept++] = copy;
++        }
++        direct_copies_.resize(kept);
++        if (top_covered != uint64_t(area.width) * rest.top_height) {
++          return kLayout;
++        }
++        direct_copy_split_ = true;
++        direct_copy_rest_ = rest;
++      } else {
++        if (first_failure != kOk) {
++          return first_failure;
++        }
++        return dump_rectangles_.empty() ? kNoOwner : kNotWhole;
++      }
+     }
+     direct_copy_pipeline_ = GetDirectCopyPipeline(source, source_is_uint, is_depth ? 0 : dest, convert, swap, endian);
+     direct_copy_depth_ = is_depth;
+     direct_copy_dest_64bpp_ = !is_depth && xenos::ColorFormat(dest) == xenos::ColorFormat::k_16_16_16_16_FLOAT;
+     direct_copy_scale_ = std::ldexp(1.0f, resolve_info.copy_dest_info.copy_dest_exp_bias);
+-    direct_copy_pitch_ = resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5;
+-    return direct_copy_pipeline_ == VK_NULL_HANDLE ? kPipeline : kOk;
++    direct_copy_pitch_ = dest_pitch;
++    if (direct_copy_pipeline_ == VK_NULL_HANDLE) {
++      return kPipeline;
++    }
++    return direct_copy_split_ ? kTop : kOk;
+   }();
+ 
+   DirectCopyStats& stats = direct_copy_stats;
+@@ -437,10 +549,12 @@ bool VulkanRenderTargetCache::PrepareDirectCopy(const draw_util::ResolveInfo& re
+       stats.start = now;
+     }
+   }
+-  if (reason != kOk) {
++  const bool ok = reason == kOk || reason == kTop;
++  if (!ok) {
+     direct_copies_.clear();
++    direct_copy_split_ = false;
+   }
+-  return reason == kOk;
++  return ok;
+ }
+ 
+ // The destination memory is already in its usage for writing from compute shaders.
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 56e5c91..fa3dc89 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -41,15 +41,15 @@
+ #include <rex/math.h>
+ #include <rex/phone_defaults.h>
+ #include <rex/ui/vulkan/util.h>
+-#include "direct_copy_plan.h"
+ #include "pass_timing.h"
+ 
+ REXCVAR_DECLARE(std::string, vulkan_fxaa_scene_shaders);
+ 
+-REXCVAR_DEFINE_INT32(vulkan_direct_copies, REX_PHONE_DEFAULT(3, 0), "GPU/Vulkan",
++REXCVAR_DEFINE_INT32(vulkan_direct_copies, REX_PHONE_DEFAULT(7, 0), "GPU/Vulkan",
+                      "Shorter ways for the copies of finished pictures, sum of: 1 - write them to the console's memory "
+-                     "in one step, 2 - also fill the texture that is read next when it was out of date")
+-    .range(0, 3)
++                     "in one step, 2 - also fill the texture that is read next when it was out of date. 4 also copies "
++                     "the upper rows directly when only the lower ones belong to something else")
++    .range(0, 7)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ REXCVAR_DEFINE_BOOL(vulkan_direct_passes, false, "GPU/Vulkan",
+                     "Probe direct rendering with a vertex barrier before guest draw two")
+@@ -1232,7 +1232,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+             ++direct_resolve_fallback_count_;
+           }
+         }
+-        if (!direct_resolved) {
++        if (!direct_resolved || (direct_copy && direct_copy_split_)) {
+           // Dump the current contents of the render targets owning the affected
+           // range to edram_buffer_.
+           uint32_t dump_base;
+@@ -1241,6 +1241,11 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+           uint32_t dump_pitch;
+           GetResolveCopyEdramTileSpan(resolve_info, dump_base, dump_row_length_used, dump_rows,
+                                       dump_pitch);
++          if (direct_copy && direct_copy_split_) {
++            // Only the lower rows go through the EDRAM buffer.
++            dump_base += direct_copy_rest_.rows_skipped * dump_pitch;
++            dump_rows -= direct_copy_rest_.rows_skipped;
++          }
+           if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
+             REXGPU_ERROR("VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+             return false;
+@@ -1321,34 +1326,46 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+           }
+           if (direct_copy) {
+             RecordDirectCopy(descriptor_set_dest);
+-          } else {
+-          UseEdramBuffer(EdramBufferUsage::kComputeRead);
+-          command_processor_.BindExternalComputePipeline(
+-              resolve_copy_pipelines_[size_t(copy_shader)]);
+-          VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
+-          descriptor_sets[kResolveCopyDescriptorSetEdram] = edram_storage_buffer_descriptor_set_;
+-          descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
+-          command_buffer.CmdVkBindDescriptorSets(
+-              VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
+-              uint32_t(rex::countof(descriptor_sets)), descriptor_sets, 0, nullptr);
+-          if (draw_resolution_scaled) {
+-            command_buffer.CmdVkPushConstants(
+-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants.dest_relative), &copy_shader_constants.dest_relative);
+-          } else {
+-            // TODO(Triang3l): Proper dest_base in case of one 512 MB shared
+-            // memory binding, or multiple shared memory bindings in case of
+-            // splitting due to maxStorageBufferRange overflow.
+-            copy_shader_constants.dest_base -=
+-                uint32_t(write_descriptor_set_dest_buffer_info.offset);
+-            command_buffer.CmdVkPushConstants(
+-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants), &copy_shader_constants);
+           }
+-          command_processor_.SubmitBarriers(true);
+-          SetDispatchSource(DispatchSource::kResolve);
+-          command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
+-          PassTimingDispatchRecorded();
++          if (!direct_copy || direct_copy_split_) {
++            if (direct_copy && direct_copy_split_) {
++              copy_shader_constants.dest_relative.edram_info.base_tiles =
++                  copy_shader_constants.dest_relative.edram_info.base_tiles +
++                  direct_copy_rest_.edram_base_add;
++              copy_shader_constants.dest_relative.coordinate_info.edram_offset_y_div_8 = 0;
++              copy_shader_constants.dest_base += direct_copy_rest_.dest_base_add;
++              copy_shader_constants.dest_relative.dest_coordinate_info.offset_y_div_8 =
++                  direct_copy_rest_.dest_offset_y >> 3;
++              copy_group_count_y = direct_copy_rest_.height >> 3;
++            }
++            UseEdramBuffer(EdramBufferUsage::kComputeRead);
++            command_processor_.BindExternalComputePipeline(
++                resolve_copy_pipelines_[size_t(copy_shader)]);
++            VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
++            descriptor_sets[kResolveCopyDescriptorSetEdram] = edram_storage_buffer_descriptor_set_;
++            descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
++            command_buffer.CmdVkBindDescriptorSets(
++                VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
++                uint32_t(rex::countof(descriptor_sets)), descriptor_sets, 0, nullptr);
++            if (draw_resolution_scaled) {
++              command_buffer.CmdVkPushConstants(
++                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants.dest_relative),
++                  &copy_shader_constants.dest_relative);
++            } else {
++              // TODO(Triang3l): Proper dest_base in case of one 512 MB shared
++              // memory binding, or multiple shared memory bindings in case of
++              // splitting due to maxStorageBufferRange overflow.
++              copy_shader_constants.dest_base -=
++                  uint32_t(write_descriptor_set_dest_buffer_info.offset);
++              command_buffer.CmdVkPushConstants(
++                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants), &copy_shader_constants);
++            }
++            command_processor_.SubmitBarriers(true);
++            SetDispatchSource(DispatchSource::kResolve);
++            command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
++            PassTimingDispatchRecorded();
+           }
+ 
+           // gpu_native_resolves: the textures viewing the destination that are up to date now

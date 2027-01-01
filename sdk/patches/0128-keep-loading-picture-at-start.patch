@@ -1,0 +1,293 @@
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index b3e8b06..a2743b2 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -625,10 +625,16 @@ class VulkanCommandProcessor : public CommandProcessor {
+   // missing, and the draws of the frame last shown (vulkan_async_load_hold_ms).
+   uint32_t frame_draws_ = 0;
+   uint32_t frame_missing_draws_ = 0;
++  uint32_t frame_textured_draws_ = 0;
+   uint32_t last_presented_frame_draws_ = 0;
+   // When the loading screen started to be kept, 0 when it is not.
+   int64_t load_hold_start_us_ = 0;
+   bool HoldFrameAfterLoad();
++  // At the start, between the loading picture and the title, the game shows black frames: true for these, so that the
++  // loading picture stays (vulkan_startup_hold_ms). Only until the first scene.
++  bool HoldStartupPicture();
++  enum class Startup { kBeforePicture, kPicture, kDone } startup_ = Startup::kBeforePicture;
++  int64_t startup_hold_start_us_ = 0;
+   // Time spent translating shaders since the last swap, for vulkan_async_translation_budget_ms.
+   int64_t swap_translation_us_ = 0;
+   // Guest frame index, since some transient resources can be reused across
+diff --git a/include/rex/ui/imgui_drawer.h b/include/rex/ui/imgui_drawer.h
+index f0fabd8..373a0a7 100644
+--- a/include/rex/ui/imgui_drawer.h
++++ b/include/rex/ui/imgui_drawer.h
+@@ -61,6 +61,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
+     SetImmediateDrawer(new_immediate_drawer);
+   }
+ 
++  // For a dialog with pictures of its own.
++  ImmediateDrawer* immediate_drawer() const { return immediate_drawer_; }
++
+   void Draw(UIDrawContext& ui_draw_context) override;
+ 
+  protected:
+diff --git a/include/rex/ui/loading_progress.h b/include/rex/ui/loading_progress.h
+index 0fc302b..094dcf5 100644
+--- a/include/rex/ui/loading_progress.h
++++ b/include/rex/ui/loading_progress.h
+@@ -3,7 +3,7 @@
+ 
+ namespace rex::ui {
+ 
+-// From 0 to 1, or negative while there is nothing to show.
++// From 0 to 1, or negative while there is nothing to show. 1: done, waiting for the first picture of the game.
+ float LoadingProgress();
+ void SetLoadingProgress(float progress);
+ 
+diff --git a/include/rex/ui/start_picture.h b/include/rex/ui/start_picture.h
+new file mode 100644
+index 0000000..9f65eac
+--- /dev/null
++++ b/include/rex/ui/start_picture.h
+@@ -0,0 +1,27 @@
++// The start of the game: the loading picture is kept while the game shows black, and melts into the title.
++#pragma once
++
++#include <rex/ui/presenter.h>
++
++namespace rex::ui {
++
++enum class StartStage : int {
++  kOff,      // not at the start, or all done
++  kWaiting,  // shaders are ready, the game has not come to the black part yet
++  kHeld,     // the loading picture is kept, the game is black
++  kScene,    // the first scene has been handed over: melt into it
++};
++StartStage GetStartStage();
++void SetStartStage(StartStage stage);
++
++struct StartPicture {
++  RawImage image;
++  // Where it is on the screen: left, top, right, bottom as fractions.
++  float rect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
++};
++// Copies what is on the screen now; waits for the GPU.
++void CaptureStartPicture(Presenter& presenter);
++// Once for each picture.
++bool TakeStartPicture(StartPicture& picture);
++
++}  // namespace rex::ui
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index 2130a26..acfbb8d 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -42,6 +42,7 @@
+ #include <rex/system/xthread.h>
+ #include <rex/ui/graphics_provider.h>
+ #include <rex/ui/loading_progress.h>
++#include <rex/ui/start_picture.h>
+ #include <rex/ui/presenter.h>
+ #include <rex/ui/window.h>
+ #include <rex/ui/windowed_app_context.h>
+@@ -193,8 +194,12 @@ void PumpWhileShaderStorageLoads(rex::graphics::CommandProcessor* command_proces
+     std::this_thread::sleep_for(kShaderStorageWaitSlice);
+   }
+ #if REX_PLATFORM_ANDROID
+-  rex::ui::SetLoadingProgress(-1.0f);
+-  if (painted) presenter->PaintFromUIThread(true);
++  // Full, it stays until the game's first picture (the swap takes it away) instead of black in between.
++  rex::ui::SetLoadingProgress(painted ? 1.0f : -1.0f);
++  if (painted) {
++    rex::ui::SetStartStage(rex::ui::StartStage::kWaiting);
++    presenter->PaintFromUIThread(true);
++  }
+ #endif
+   if (rex::ui::Window* current_window = find_window()) {
+     current_window->SetTitle(original_title);
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 6936ae3..88ca0db 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -46,6 +46,8 @@
+ #include <rex/types.h>
+ #include <rex/memory/utils.h>
+ #include <rex/ui/flags.h>
++#include <rex/ui/loading_progress.h>
++#include <rex/ui/start_picture.h>
+ #include <rex/ui/vulkan/presenter.h>
+ #include <rex/ui/vulkan/util.h>
+ 
+@@ -78,6 +80,9 @@ REXCVAR_DEFINE_INT32(vulkan_async_max_held_frames, REX_PHONE_DEFAULT(1, 0), "GPU
+     .range(0, 1000)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_INT32(vulkan_startup_hold_ms, REX_PHONE_DEFAULT(6000, 0), "GPU/Vulkan",
++                     "At the start, keep the loading picture instead of black frames until the title is drawn, for at "
++                     "most this many milliseconds (0 = off)");
+ REXCVAR_DEFINE_INT32(vulkan_async_load_hold_ms, REX_PHONE_DEFAULT(8000, 0), "GPU/Vulkan",
+                      "After a loading screen, keep it on screen up to this long while many of the new "
+                      "scene's pipelines are missing, and spend more of each frame on translating "
+@@ -3185,6 +3190,46 @@ bool VulkanCommandProcessor::HoldFrameAfterLoad() {
+   return now_us - load_hold_start_us_ < limit_us;
+ }
+ 
++bool VulkanCommandProcessor::HoldStartupPicture() {
++  if (startup_ == Startup::kDone) return false;
++  const int64_t limit_us = int64_t(REXCVAR_GET(vulkan_startup_hold_ms)) * 1000;
++  // The loading picture is a video: one or a few draws with a texture. The black frames only clear.
++  constexpr uint32_t kSceneDraws = 20;
++  const int64_t now_us = SteadyNowUs();
++  static uint32_t logged_draws = ~0u, logged_textured = ~0u, lines = 0;
++  if ((frame_draws_ != logged_draws || frame_textured_draws_ != logged_textured) && lines < 40) {
++    ++lines;
++    logged_draws = frame_draws_;
++    logged_textured = frame_textured_draws_;
++    REXGPU_INFO("STARTUP frame with {} draws, {} with a texture", frame_draws_, frame_textured_draws_);
++  }
++  if (limit_us <= 0 || frame_textured_draws_ >= kSceneDraws) {
++    startup_ = Startup::kDone;
++    REXGPU_INFO("STARTUP first scene, the loading picture was kept for {} ms",
++                startup_hold_start_us_ ? (now_us - startup_hold_start_us_) / 1000 : 0);
++    return false;
++  }
++  if (frame_textured_draws_) {
++    startup_ = Startup::kPicture;
++    startup_hold_start_us_ = 0;
++    if (ui::GetStartStage() == ui::StartStage::kHeld) ui::SetStartStage(ui::StartStage::kWaiting);
++    return false;
++  }
++  if (startup_ != Startup::kPicture) return false;
++  if (!startup_hold_start_us_) {
++    startup_hold_start_us_ = now_us;
++    if (ui::GetStartStage() == ui::StartStage::kWaiting) {
++      if (ui::Presenter* presenter = graphics_system_->presenter()) ui::CaptureStartPicture(*presenter);
++      ui::SetStartStage(ui::StartStage::kHeld);
++      REXGPU_INFO("STARTUP copied the loading picture in {} us", SteadyNowUs() - now_us);
++    }
++  }
++  if (now_us - startup_hold_start_us_ < limit_us) return true;
++  startup_ = Startup::kDone;
++  REXGPU_INFO("STARTUP nothing to show for {} ms, gave up", limit_us / 1000);
++  return false;
++}
++
+ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                        uint32_t frontbuffer_height) {
+   swap_translation_us_ = 0;
+@@ -3212,6 +3257,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+     return;
+   }
+ 
++  if (HoldStartupPicture()) {
++    EndSubmission(true);
++    return;
++  }
++
+   bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
+                                             REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+                                             frame_used_async_placeholder_pipeline_;
+@@ -3922,6 +3972,14 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   // End the frame even if did not present for any reason (the image refresher
+   // was not called), to prevent leaking per-frame resources.
+   EndSubmission(true);
++
++  // The game has a picture now, or this is off: the finished "preparing shaders" screen goes. Only after the picture is
++  // handed over, so that no black shows in between.
++  if (startup_ != Startup::kBeforePicture && ui::LoadingProgress() >= 0.0f) ui::SetLoadingProgress(-1.0f);
++  if (startup_ == Startup::kDone) {
++    const ui::StartStage stage = ui::GetStartStage();
++    if (stage == ui::StartStage::kWaiting || stage == ui::StartStage::kHeld) ui::SetStartStage(ui::StartStage::kScene);
++  }
+ }
+ 
+ bool VulkanCommandProcessor::PushBufferMemoryBarrier(
+@@ -4984,6 +5042,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   REX_ANDROID_GPU_STAT(const uint64_t uploaded_before_textures =
+                            android_gpu_stats_.shared_memory_upload_bytes);
++  frame_textured_draws_ += used_texture_mask != 0;
+   texture_cache_->RequestTextures(used_texture_mask);
+   REX_ANDROID_GPU_STAT(android_gpu_stats_.upload_bytes_texture +=
+                        android_gpu_stats_.shared_memory_upload_bytes - uploaded_before_textures);
+@@ -7010,6 +7069,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     frame_used_async_placeholder_pipeline_ = false;
+     frame_draws_ = 0;
+     frame_missing_draws_ = 0;
++    frame_textured_draws_ = 0;
+ 
+     // Reset bindings that depend on transient data.
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 61c7ca9..6f80851 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -23,6 +23,7 @@
+ #include <rex/ui/guest_output_liveness.h>
+ #include <rex/ui/loading_progress.h>
+ #include <rex/ui/presenter.h>
++#include <rex/ui/start_picture.h>
+ #include <rex/ui/window.h>
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+@@ -656,6 +657,33 @@ std::atomic<float> loading_progress{-1.0f};
+ float LoadingProgress() { return loading_progress.load(std::memory_order_relaxed); }
+ void SetLoadingProgress(float progress) { loading_progress.store(progress, std::memory_order_relaxed); }
+ 
++namespace {
++std::atomic<StartStage> start_stage{StartStage::kOff};
++std::mutex start_picture_mutex;
++StartPicture start_picture;
++bool start_picture_ready = false;
++// Where the last painted guest output was.
++std::atomic<float> painted_rect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
++}  // namespace
++StartStage GetStartStage() { return start_stage.load(std::memory_order_acquire); }
++void SetStartStage(StartStage stage) { start_stage.store(stage, std::memory_order_release); }
++void CaptureStartPicture(Presenter& presenter) {
++  StartPicture picture;
++  if (!presenter.CaptureGuestOutput(picture.image)) return;
++  for (int i = 0; i < 4; ++i) picture.rect[i] = painted_rect[i].load(std::memory_order_relaxed);
++  std::lock_guard<std::mutex> lock(start_picture_mutex);
++  start_picture = std::move(picture);
++  start_picture_ready = true;
++}
++bool TakeStartPicture(StartPicture& picture) {
++  std::lock_guard<std::mutex> lock(start_picture_mutex);
++  if (!start_picture_ready) return false;
++  picture = std::move(start_picture);
++  start_picture = {};
++  start_picture_ready = false;
++  return true;
++}
++
+ bool Presenter::RefreshGuestOutput(
+     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+     uint32_t display_aspect_ratio_y,
+@@ -888,7 +916,10 @@ void Presenter::RemoveUIDrawerFromUIThread(UIDrawer* drawer) {
+ }
+ 
+ void Presenter::RequestUIPaintFromUIThread() {
+-  if (IsGuestOutputLive(SteadyNowMs(),
++  // At the start the guest output pauses while the loading picture is kept: a request dropped just before that would be
++  // the last one.
++  if (GetStartStage() == StartStage::kOff &&
++      IsGuestOutputLive(SteadyNowMs(),
+                         last_guest_output_refresh_ms_.load(std::memory_order_relaxed))) {
+     return;
+   }
+@@ -1161,6 +1192,13 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     return flow;
+   }
+ 
++  if (GetStartStage() != StartStage::kOff) {
++    painted_rect[0].store(float(flow.output_x) / float(host_rt_width), std::memory_order_relaxed);
++    painted_rect[1].store(float(flow.output_y) / float(host_rt_height), std::memory_order_relaxed);
++    painted_rect[2].store(float(output_right) / float(host_rt_width), std::memory_order_relaxed);
++    painted_rect[3].store(float(output_bottom) / float(host_rt_height), std::memory_order_relaxed);
++  }
++
+   // The output image may have a part of it outside the final render target (if
+   // using the overscan area to stretch the image to the entire surface while
+   // preserving the guest aspect ratio if it differs from the host one, for

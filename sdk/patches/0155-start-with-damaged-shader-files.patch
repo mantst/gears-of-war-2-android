@@ -1,0 +1,500 @@
+diff --git a/include/rex/graphics/vulkan/shader_storage_guard.h b/include/rex/graphics/vulkan/shader_storage_guard.h
+new file mode 100644
+index 0000000..f525775
+--- /dev/null
++++ b/include/rex/graphics/vulkan/shader_storage_guard.h
+@@ -0,0 +1,158 @@
++#pragma once
++// Keeps a damaged shader storage from stopping the game: bounded reading of its files, and a count of the starts that
++// ended while the shaders were prepared. Pure, for host unit tests.
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <new>
++#include <system_error>
++#include <vector>
++
++namespace rex::graphics::vulkan::shader_storage_guard {
++
++// The packet that loads a shader gives its size in 16 bits.
++inline constexpr uint32_t kMaxShaderDwords = 0xFFFF;
++// Far above what the game fills them with.
++inline constexpr uint64_t kMaxPipelineFileBytes = uint64_t(64) << 20;
++inline constexpr uint64_t kMaxDriverFileBytes = uint64_t(256) << 20;
++
++// Reads the shader records that follow the file header, the file being at `start`. Stops at the first record that is
++// cut off, too long or has a wrong hash, and returns the size of the valid part. Nothing is allocated for a length
++// before it is checked.
++template <typename Header, typename Hash, typename Load>
++uint64_t ReadShaderRecords(std::FILE* file, uint64_t start, uint64_t file_size, Hash hash, Load load) {
++  uint64_t valid = start;
++  std::vector<uint32_t> ucode;
++  ucode.reserve(kMaxShaderDwords);
++  Header header;
++  while (file_size >= valid + sizeof(header) && std::fread(&header, sizeof(header), 1, file) == 1) {
++    const uint32_t dwords = header.ucode_dword_count;
++    const size_t bytes = size_t(dwords) * sizeof(uint32_t);
++    if (dwords > kMaxShaderDwords || bytes > file_size - valid - sizeof(header)) {
++      break;
++    }
++    ucode.resize(dwords);
++    if (bytes && std::fread(ucode.data(), bytes, 1, file) != 1) {
++      break;
++    }
++    const uint64_t data_hash = hash(ucode.data(), bytes);
++    if (header.ucode_data_hash != data_hash) {
++      break;
++    }
++    valid += sizeof(header) + bytes;
++    load(header, ucode.data(), data_hash);
++  }
++  return valid;
++}
++
++// Empty if the file is empty, larger than `max_bytes`, or cannot be read.
++inline std::vector<uint8_t> ReadWholeFile(std::FILE* file, uint64_t max_bytes) {
++  std::vector<uint8_t> data;
++  if (std::fseek(file, 0, SEEK_END) != 0) {
++    return data;
++  }
++  const long size = std::ftell(file);
++  if (size <= 0 || uint64_t(size) > max_bytes || std::fseek(file, 0, SEEK_SET) != 0) {
++    return data;
++  }
++  try {
++    data.resize(size_t(size));
++  } catch (const std::bad_alloc&) {
++    return data;
++  }
++  if (std::fread(data.data(), 1, data.size(), file) != data.size()) {
++    data.clear();
++  }
++  return data;
++}
++
++// One digit beside the shader files. gow2_shader_list_store.h reads it too.
++inline constexpr const char* kAttemptsFile = "prepare_attempts";
++// Says that the list of shaders has been added to the storage.
++inline constexpr const char* kListMarker = "shader_list.done";
++inline constexpr int kDiedStartsLimit = 2;
++
++inline int ReadAttempts(const std::filesystem::path& directory) {
++  std::ifstream file(directory / kAttemptsFile, std::ios::binary);
++  char digit = 0;
++  return file.get(digit) && digit >= '0' && digit <= '9' ? digit - '0' : 0;
++}
++
++inline void WriteAttempts(const std::filesystem::path& directory, int attempts) {
++  if (attempts <= 0) {
++    std::error_code error;
++    std::filesystem::remove(directory / kAttemptsFile, error);
++    return;
++  }
++  std::ofstream file(directory / kAttemptsFile, std::ios::binary | std::ios::trunc);
++  file.put(char('0' + (attempts > 9 ? 9 : attempts)));
++}
++
++// Renames the shader files to *.bad, over older ones, and forgets that the list was added. Nothing else is touched.
++inline void SetFilesAside(const std::filesystem::path& directory) {
++  std::error_code error;
++  std::vector<std::filesystem::path> files;
++  for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
++    const auto extension = it->path().extension();
++    if (extension == ".xsh" || extension == ".xpso" || extension == ".vkpc") {
++      files.push_back(it->path());
++    }
++  }
++  for (const std::filesystem::path& file : files) {
++    std::filesystem::path aside = file;
++    aside += ".bad";
++    std::filesystem::rename(file, aside, error);
++  }
++  std::filesystem::remove(directory / kListMarker, error);
++}
++
++// Lives as long as the preparation of the shaders. A start that dies in it stays counted; after two in a row the next
++// one sets the files aside.
++class PreparationAttempt {
++ public:
++  explicit PreparationAttempt(const std::filesystem::path& directory)
++      : directory_(directory), died_(ReadAttempts(directory)) {
++    if (died_ >= kDiedStartsLimit) {
++      SetFilesAside(directory_);
++      set_aside_ = true;
++      died_ = 0;
++    }
++    WriteAttempts(directory_, died_ + 1);
++  }
++  ~PreparationAttempt() { WriteAttempts(directory_, 0); }
++  PreparationAttempt(const PreparationAttempt&) = delete;
++  PreparationAttempt& operator=(const PreparationAttempt&) = delete;
++
++  // A phone ends apps that are away to free memory: such an end does not count.
++  void SetForeground(bool foreground) {
++    if (foreground != foreground_) {
++      foreground_ = foreground;
++      WriteAttempts(directory_, foreground ? died_ + 1 : died_);
++    }
++  }
++  bool set_aside() const { return set_aside_; }
++
++ private:
++  std::filesystem::path directory_;
++  int died_;
++  bool set_aside_ = false;
++  bool foreground_ = true;
++};
++
++// Android gives the app on screen an oom_score_adj of 0 and every other one more. Unreadable counts as on screen.
++inline bool IsInForeground(const char* score_path = "/proc/self/oom_score_adj") {
++  std::FILE* file = std::fopen(score_path, "rb");
++  if (!file) {
++    return true;
++  }
++  char text[16] = {};
++  const size_t length = std::fread(text, 1, sizeof(text) - 1, file);
++  std::fclose(file);
++  return !length || std::atoi(text) <= 0;
++}
++
++}  // namespace rex::graphics::vulkan::shader_storage_guard
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 9d164b9..c4bf0ec 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -22,6 +22,8 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
++#include <mutex>
++#include <new>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -50,6 +52,7 @@
+ #include <rex/graphics/vulkan/command_processor.h>
+ #include <rex/graphics/vulkan/pipeline_cache.h>
+ #include <rex/graphics/vulkan/shader.h>
++#include <rex/graphics/vulkan/shader_storage_guard.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/hash.h>
+ #include <rex/logging.h>
+@@ -84,6 +87,10 @@ REXCVAR_DEFINE_INT32(
+     .range(-1, 32)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++REXCVAR_DEFINE_BOOL(vulkan_shader_storage_skip, false, "GPU/Vulkan",
++                    "Neither read nor write the stored shader files; shaders are prepared while playing. "
++                    "For the launcher's Safe mode.");
++
+ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
+                     "Render tessellation as wireframe")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -175,6 +182,49 @@ namespace rex::graphics::vulkan {
+ 
+ namespace {
+ 
++#if REX_PLATFORM_ANDROID
++// Counts this start until the shaders are prepared (shader_storage_guard.h), and follows whether the app is on screen.
++class PreparationWatch {
++ public:
++  explicit PreparationWatch(const std::filesystem::path& directory) : attempt_(directory) {
++    if (attempt_.set_aside()) {
++      REXGPU_WARN(
++          "SHADERSTORAGE the last two starts ended while the shaders were prepared: the shader files are set aside "
++          "as *.bad");
++    }
++    attempt_.SetForeground(shader_storage_guard::IsInForeground());
++    thread_ = rex::thread::Thread::Create({}, [this]() {
++      std::unique_lock<std::mutex> lock(mutex_);
++      while (!stop_cond_.wait_for(lock, std::chrono::milliseconds(200), [this]() { return stop_; })) {
++        attempt_.SetForeground(shader_storage_guard::IsInForeground());
++      }
++    });
++    if (!thread_) {
++      REXGPU_WARN("SHADERSTORAGE no thread to watch whether the app is on screen");
++    }
++  }
++
++  ~PreparationWatch() {
++    if (!thread_) {
++      return;
++    }
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      stop_ = true;
++    }
++    stop_cond_.notify_all();
++    rex::thread::Wait(thread_.get(), false);
++  }
++
++ private:
++  shader_storage_guard::PreparationAttempt attempt_;
++  std::mutex mutex_;
++  std::condition_variable stop_cond_;
++  bool stop_ = false;
++  std::unique_ptr<rex::thread::Thread> thread_;
++};
++#endif
++
+ // Threads for what the storage holds. At the start nothing else runs, so a phone gives all its cores.
+ uint32_t GetStorageThreadCount(bool blocking) {
+   uint32_t processor_count = rex::thread::logical_processor_count();
+@@ -213,16 +263,8 @@ std::vector<uint8_t> ReadAndroidPipelineCacheFile(const std::filesystem::path& p
+   if (!file) {
+     return {};
+   }
+-  std::vector<uint8_t> data;
+-  if (fseek(file, 0, SEEK_END) == 0) {
+-    const long size = ftell(file);
+-    if (size > 0 && fseek(file, 0, SEEK_SET) == 0) {
+-      data.resize(static_cast<size_t>(size));
+-      if (fread(data.data(), 1, data.size(), file) != data.size()) {
+-        data.clear();
+-      }
+-    }
+-  }
++  std::vector<uint8_t> data =
++      shader_storage_guard::ReadWholeFile(file, shader_storage_guard::kMaxDriverFileBytes);
+   fclose(file);
+   return data;
+ }
+@@ -677,7 +719,12 @@ bool VulkanPipelineCache::Initialize() {
+     for (size_t i = 0; i < creation_thread_count; ++i) {
+       std::unique_ptr<rex::thread::Thread> creation_thread =
+           rex::thread::Thread::Create({}, [this, i]() { CreationThread(i); });
+-      assert_not_null(creation_thread);
++      if (!creation_thread) {
++        // With none, pipelines are created on the calling thread.
++        REXGPU_WARN("VulkanPipelineCache: only {} of {} pipeline threads could be started", i,
++                    creation_thread_count);
++        break;
++      }
+       creation_thread->set_name("Vulkan Pipelines");
+       creation_threads_.push_back(std::move(creation_thread));
+     }
+@@ -800,6 +847,11 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     startup_loading_ = false;
+   }
+ 
++  if (REXCVAR_GET(vulkan_shader_storage_skip)) {
++    REXGPU_INFO("SHADERSTORAGE left out: nothing is read or saved");
++    return;
++  }
++
+   auto shader_storage_root = cache_root / "shaders";
+   auto shader_storage_shareable_root = shader_storage_root / "shareable";
+   if (!std::filesystem::exists(shader_storage_shareable_root)) {
+@@ -812,6 +864,16 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     }
+   }
+ 
++#if REX_PLATFORM_ANDROID
++  // Before any stored file is opened; ends with this function.
++  const PreparationWatch preparation_watch(shader_storage_shareable_root);
++#endif
++  // The list of shaders has to be added again if a file it went into loses anything.
++  const auto forget_shader_list = [&shader_storage_shareable_root]() {
++    std::error_code error;
++    std::filesystem::remove(shader_storage_shareable_root / shader_storage_guard::kListMarker, error);
++  };
++
+ #if REX_PLATFORM_ANDROID || REX_PLATFORM_WIN32 || REX_PLATFORM_LINUX
+   // Three, so that trying out drivers does not mean building everything again at each change.
+   OpenAndroidPipelineCache(pipeline_cache_file::ChooseFile(
+@@ -855,22 +917,39 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     uint32_t magic_api;
+     uint32_t version_swapped;
+   } pipeline_storage_file_header;
++  int64_t pipeline_storage_file_size = 0;
++  if (rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END)) {
++    pipeline_storage_file_size = rex::filesystem::Tell(pipeline_storage_file_);
++  }
++  rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_SET);
++  bool pipeline_storage_header_valid = false;
+   if (fread(&pipeline_storage_file_header, sizeof(pipeline_storage_file_header), 1,
+             pipeline_storage_file_) &&
+       pipeline_storage_file_header.magic == pipeline_storage_magic &&
+       pipeline_storage_file_header.magic_api == pipeline_storage_magic_api &&
+       pipeline_storage_file_header.version_swapped == pipeline_storage_version_swapped) {
+-    rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END);
+-    int64_t pipeline_storage_told_end = rex::filesystem::Tell(pipeline_storage_file_);
+-    size_t pipeline_storage_told_count =
+-        size_t(pipeline_storage_told_end >= int64_t(sizeof(pipeline_storage_file_header))
+-                   ? (uint64_t(pipeline_storage_told_end) - sizeof(pipeline_storage_file_header)) /
+-                         pipeline_storage_record_size
+-                   : 0);
++    pipeline_storage_header_valid = true;
++    size_t pipeline_storage_told_count = 0;
++    if (uint64_t(pipeline_storage_file_size) > shader_storage_guard::kMaxPipelineFileBytes) {
++      REXGPU_WARN("SHADERSTORAGE the pipeline file is impossibly large ({} bytes), dropped",
++                  pipeline_storage_file_size);
++    } else if (pipeline_storage_file_size >= int64_t(sizeof(pipeline_storage_file_header))) {
++      pipeline_storage_told_count =
++          size_t((uint64_t(pipeline_storage_file_size) - sizeof(pipeline_storage_file_header)) /
++                 pipeline_storage_record_size);
++    }
+     if (pipeline_storage_told_count &&
+         rex::filesystem::Seek(pipeline_storage_file_, int64_t(sizeof(pipeline_storage_file_header)),
+                               SEEK_SET)) {
+-      pipeline_stored_descriptions.resize(pipeline_storage_told_count);
++      try {
++        pipeline_stored_descriptions.resize(pipeline_storage_told_count);
++      } catch (const std::bad_alloc&) {
++        REXGPU_ERROR("SHADERSTORAGE no memory for {} pipelines, persistent shader storage is off",
++                     pipeline_storage_told_count);
++        fclose(pipeline_storage_file_);
++        pipeline_storage_file_ = nullptr;
++        return;
++      }
+       // A record may be shorter than PipelineStoredDescription, so read one by
+       // one (the rest of each element stays zero).
+       size_t pipeline_storage_read_count = 0;
+@@ -945,6 +1024,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     }
+   }
+ 
++  if (!pipeline_storage_header_valid ||
++      uint64_t(pipeline_storage_file_size) !=
++          sizeof(pipeline_storage_file_header) +
++              pipeline_storage_record_size * uint64_t(pipeline_storage_valid_count)) {
++    forget_shader_list();
++  }
++
+   // Initialize the Xenos shader storage stream.
+   auto shader_storage_file_path =
+       shader_storage_shareable_root / fmt::format("{:08X}.xsh", title_id);
+@@ -967,44 +1053,43 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   // 'XESH'.
+   const uint32_t shader_storage_magic = 0x48534558;
+   size_t shaders_loaded_from_storage = 0;
++  int64_t shader_storage_file_size = 0;
++  if (rex::filesystem::Seek(shader_storage_file_, 0, SEEK_END)) {
++    shader_storage_file_size = rex::filesystem::Tell(shader_storage_file_);
++  }
++  rex::filesystem::Seek(shader_storage_file_, 0, SEEK_SET);
+   if (fread(&shader_storage_file_header, sizeof(shader_storage_file_header), 1,
+             shader_storage_file_) &&
+       shader_storage_file_header.magic == shader_storage_magic &&
+       rex::byte_swap(shader_storage_file_header.version_swapped) == ShaderStoredHeader::kVersion) {
+-    uint64_t shader_storage_valid_bytes = sizeof(shader_storage_file_header);
+     // Load shaders written by previous runs until the end of the file or until
+     // a corrupted one is detected.
+-    ShaderStoredHeader shader_header;
+-    std::vector<uint32_t> ucode_dwords;
+-    ucode_dwords.reserve(0xFFFF);
+-    while (true) {
+-      if (!fread(&shader_header, sizeof(shader_header), 1, shader_storage_file_)) {
+-        break;
+-      }
+-      size_t ucode_byte_count = shader_header.ucode_dword_count * sizeof(uint32_t);
+-      ucode_dwords.resize(shader_header.ucode_dword_count);
+-      if (shader_header.ucode_dword_count &&
+-          !fread(ucode_dwords.data(), ucode_byte_count, 1, shader_storage_file_)) {
+-        break;
+-      }
+-      uint64_t ucode_data_hash = XXH3_64bits(ucode_dwords.data(), ucode_byte_count);
+-      if (shader_header.ucode_data_hash != ucode_data_hash) {
+-        // Validation failed.
+-        break;
+-      }
+-      shader_storage_valid_bytes += sizeof(shader_header) + ucode_byte_count;
+-      VulkanShader* shader = LoadShader(shader_header.type, ucode_dwords.data(),
+-                                        shader_header.ucode_dword_count, ucode_data_hash);
+-      if (shader->ucode_storage_index() == shader_storage_index_) {
+-        // Appeared twice in this file for some reason - skip.
+-        continue;
+-      }
+-      // Loaded from the current storage - don't write again.
+-      shader->set_ucode_storage_index(shader_storage_index_);
+-      ++shaders_loaded_from_storage;
++    const uint64_t shader_storage_valid_bytes =
++        shader_storage_guard::ReadShaderRecords<ShaderStoredHeader>(
++            shader_storage_file_, sizeof(shader_storage_file_header),
++            uint64_t(std::max(shader_storage_file_size, int64_t(0))),
++            [](const uint32_t* data, size_t size) { return XXH3_64bits(data, size); },
++            [this, &shaders_loaded_from_storage](const ShaderStoredHeader& shader_header,
++                                                 const uint32_t* ucode_dwords,
++                                                 uint64_t ucode_data_hash) {
++              VulkanShader* shader = LoadShader(shader_header.type, ucode_dwords,
++                                                shader_header.ucode_dword_count, ucode_data_hash);
++              if (shader->ucode_storage_index() == shader_storage_index_) {
++                // Appeared twice in this file for some reason - skip.
++                return;
++              }
++              // Loaded from the current storage - don't write again.
++              shader->set_ucode_storage_index(shader_storage_index_);
++              ++shaders_loaded_from_storage;
++            });
++    if (int64_t(shader_storage_valid_bytes) != shader_storage_file_size) {
++      REXGPU_WARN("SHADERSTORAGE the shader file is damaged: {} of {} bytes kept",
++                  shader_storage_valid_bytes, shader_storage_file_size);
++      forget_shader_list();
+     }
+     rex::filesystem::TruncateStdioFile(shader_storage_file_, shader_storage_valid_bytes);
+   } else {
++    forget_shader_list();
+     rex::filesystem::TruncateStdioFile(shader_storage_file_, 0);
+     shader_storage_file_header.magic = shader_storage_magic;
+     shader_storage_file_header.version_swapped = rex::byte_swap(ShaderStoredHeader::kVersion);
+@@ -1075,10 +1160,17 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+             string::StringBuffer disasm_buffer;
+             translation_worker(*translator, disasm_buffer);
+           });
+-      assert_not_null(translation_thread);
++      if (!translation_thread) {
++        REXGPU_WARN("SHADERSTORAGE only {} of {} shader threads could be started", i,
++                    translation_thread_count);
++        break;
++      }
+       translation_thread->set_name("Vulkan Shaders");
+       translation_threads.push_back(std::move(translation_thread));
+     }
++    if (translation_threads.empty()) {
++      translation_worker(*shader_translator_, ucode_disasm_buffer_);
++    }
+     for (const auto& translation_thread : translation_threads) {
+       rex::thread::Wait(translation_thread.get(), false);
+     }
+@@ -1167,10 +1259,17 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+       for (size_t i = 0; i < creation_thread_count; ++i) {
+         std::unique_ptr<rex::thread::Thread> creation_thread =
+             rex::thread::Thread::Create({}, creation_worker);
+-        assert_not_null(creation_thread);
++        if (!creation_thread) {
++          REXGPU_WARN("SHADERSTORAGE only {} of {} pipeline threads could be started", i,
++                      creation_thread_count);
++          break;
++        }
+         creation_thread->set_name("Vulkan Pipelines");
+         creation_threads.push_back(std::move(creation_thread));
+       }
++      if (creation_threads.empty()) {
++        creation_worker();
++      }
+       for (const auto& creation_thread : creation_threads) {
+         rex::thread::Wait(creation_thread.get(), false);
+       }
+@@ -1215,8 +1314,16 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   storage_write_flush_pipelines_ = false;
+   storage_write_thread_shutdown_ = false;
+   storage_write_thread_ = rex::thread::Thread::Create({}, [this]() { StorageWriteThread(); });
+-  assert_not_null(storage_write_thread_);
+-  storage_write_thread_->set_name("Vulkan Storage writer");
++  if (storage_write_thread_) {
++    storage_write_thread_->set_name("Vulkan Storage writer");
++  } else {
++    // Without the files nothing is queued for a writer.
++    REXGPU_WARN("SHADERSTORAGE no thread to write with: new shaders are not saved");
++    fclose(pipeline_storage_file_);
++    pipeline_storage_file_ = nullptr;
++    fclose(shader_storage_file_);
++    shader_storage_file_ = nullptr;
++  }
+   REXGPU_INFO(
+       "SHADERSTORAGE loaded {} shaders and {} pipelines in {} ms ({})",
+       shaders_loaded_from_storage, pipeline_stored_descriptions.size(),

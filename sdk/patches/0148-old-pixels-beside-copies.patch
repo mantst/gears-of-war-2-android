@@ -1,0 +1,433 @@
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 5cede62..24b5234 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -16,6 +16,7 @@
+ #include <cstring>
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <unordered_map>
+ 
+@@ -778,8 +779,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+     uint32_t width, height;
+   };
+   std::string DescribeCopy(const draw_util::ResolveInfo& resolve_info) const;
+-  // Remembers which part of the destination texture is in use. Returns whether this copy covers all of it.
+-  bool NoteCopiedArea(const draw_util::ResolveInfo& resolve_info);
++  // Remembers which part of the destination texture is in use. Returns the last frame in which
++  // something was copied outside this copy, or empty if this copy does not start at the origin.
++  std::optional<uint64_t> NoteCopiedArea(const draw_util::ResolveInfo& resolve_info);
+   VkPipeline GetDirectCopyPipeline(uint32_t source, bool source_is_uint, uint32_t dest, bool convert, bool swap,
+                                    uint32_t endian);
+   bool PrepareDirectCopy(const draw_util::ResolveInfo& resolve_info, draw_util::ResolveCopyShaderIndex copy_shader);
+@@ -904,7 +906,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   // from the source host render target into the texture cache textures viewing the destination
+   // that were up to date before the resolve, and marks them up to date.
+   void WriteResolveToTextures(const draw_util::ResolveInfo& resolve_info,
+-                              VulkanTextureCache& texture_cache, bool covers_used_area);
++                              VulkanTextureCache& texture_cache,
++                              std::optional<uint64_t> outside_written_frame);
+   void CountNativeResolveFallback(NativeResolveFallback reason, uint64_t count = 1) {
+     native_resolve_fallbacks_[size_t(reason)] += count;
+   }
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index bbbed17..806a22a 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <deque>
+ #include <memory>
++#include <optional>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -193,8 +194,9 @@ class VulkanTextureCache final : public TextureCache {
+     // shaders (ResolveEdramInfo::fill_half_pixel_offset).
+     uint32_t fill_x = 0;
+     uint32_t fill_y = 0;
+-    // Whether nothing outside the rectangle is in use, so the texture needn't have been up to date before.
+-    bool covers_used_area = false;
++    // Last frame in which something was copied outside the rectangle (empty if not starting at the
++    // origin or filling outdated textures is disabled).
++    std::optional<uint64_t> outside_written_frame;
+   };
+   // gpu_native_resolves: the current usage of the source, updated if it's transitioned.
+   struct NativeResolveSourceUsage {
+@@ -312,6 +314,10 @@ class VulkanTextureCache final : public TextureCache {
+       return old_usage;
+     }
+ 
++    // Last frame in which the base level was completely filled (0 = never).
++    uint64_t last_complete_frame() const { return last_complete_frame_; }
++    void SetLastCompleteFrame(uint64_t frame) { last_complete_frame_ = frame; }
++
+     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
+     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+ 
+@@ -376,6 +382,7 @@ class VulkanTextureCache final : public TextureCache {
+     VmaAllocation allocation_;
+ 
+     Usage usage_ = Usage::kUndefined;
++    uint64_t last_complete_frame_ = 0;
+ 
+     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
+     std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
+diff --git a/src/graphics/vulkan/copied_areas.h b/src/graphics/vulkan/copied_areas.h
+new file mode 100644
+index 0000000..726f739
+--- /dev/null
++++ b/src/graphics/vulkan/copied_areas.h
+@@ -0,0 +1,141 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace rex::graphics {
++
++// Tracks the extents copied from the origin side to each (base, format, pitch)
++// destination in guest memory so callers can tell when anything outside a
++// rectangle was last written.
++class CopiedAreas {
++ public:
++  static constexpr size_t kMaxExtents = 4;
++  static constexpr size_t kMaxRecords = 256;
++
++  // Notes a copy reaching from the origin side up to (right, bottom), where
++  // UINT32_MAX means reaching everywhere. Returns the last frame in which
++  // something reached outside (right, bottom) for this (base, format, pitch).
++  // Unknown memory (first copy for a key) is counted as written everywhere in
++  // the current frame, so the first copy returns `frame`.
++  uint64_t Note(uint32_t base, uint32_t format, uint32_t pitch, uint32_t right, uint32_t bottom,
++                uint64_t frame) {
++    Record* record = nullptr;
++    for (Record& existing : records_) {
++      if (existing.base == base && existing.format == format && existing.pitch == pitch) {
++        record = &existing;
++        break;
++      }
++    }
++    if (!record) {
++      if (records_.size() >= kMaxRecords) {
++        records_.clear();
++      }
++      Record created;
++      created.base = base;
++      created.format = format;
++      created.pitch = pitch;
++      created.count = 1;
++      created.extents[0] = {UINT32_MAX, UINT32_MAX, frame};
++      records_.push_back(created);
++      return frame;
++    }
++
++    uint64_t outside_frame = 0;
++    for (uint32_t i = 0; i < record->count; ++i) {
++      const Extent& extent = record->extents[i];
++      if (extent.right > right || extent.bottom > bottom) {
++        outside_frame = std::max(outside_frame, extent.frame);
++      }
++    }
++
++    AddExtent(*record, right, bottom, frame);
++    return outside_frame;
++  }
++
++  void Clear() { records_.clear(); }
++
++ private:
++  struct Extent {
++    uint32_t right = 0;
++    uint32_t bottom = 0;
++    uint64_t frame = 0;
++  };
++
++  struct Record {
++    uint32_t base = 0;
++    uint32_t format = 0;
++    uint32_t pitch = 0;
++    uint32_t count = 0;
++    std::array<Extent, kMaxExtents> extents = {};
++  };
++
++  static void AddExtent(Record& record, uint32_t right, uint32_t bottom, uint64_t frame) {
++    static_assert(kMaxExtents >= 2);
++    for (uint32_t i = 0; i < record.count; ++i) {
++      if (record.extents[i].right == right && record.extents[i].bottom == bottom) {
++        record.extents[i].frame = std::max(record.extents[i].frame, frame);
++        return;
++      }
++    }
++    if (record.count < kMaxExtents) {
++      record.extents[record.count++] = {right, bottom, frame};
++      return;
++    }
++
++    // Merge the two entries with the oldest frames into one covering both with
++    // the newer frame (may only err towards "written outside").
++    uint32_t oldest0 = 0;
++    uint32_t oldest1 = 1;
++    if (record.extents[oldest1].frame < record.extents[oldest0].frame) {
++      std::swap(oldest0, oldest1);
++    }
++    for (uint32_t i = 2; i < record.count; ++i) {
++      if (record.extents[i].frame < record.extents[oldest0].frame) {
++        oldest1 = oldest0;
++        oldest0 = i;
++      } else if (record.extents[i].frame < record.extents[oldest1].frame) {
++        oldest1 = i;
++      }
++    }
++
++    const Extent merged = {
++        std::max(record.extents[oldest0].right, record.extents[oldest1].right),
++        std::max(record.extents[oldest0].bottom, record.extents[oldest1].bottom),
++        std::max(record.extents[oldest0].frame, record.extents[oldest1].frame),
++    };
++
++    const uint32_t remove_hi = std::max(oldest0, oldest1);
++    const uint32_t remove_lo = std::min(oldest0, oldest1);
++    record.extents[remove_hi] = record.extents[--record.count];
++    record.extents[remove_lo] = record.extents[--record.count];
++
++    bool merged_combined = false;
++    for (uint32_t i = 0; i < record.count; ++i) {
++      if (record.extents[i].right == merged.right && record.extents[i].bottom == merged.bottom) {
++        record.extents[i].frame = std::max(record.extents[i].frame, merged.frame);
++        merged_combined = true;
++        break;
++      }
++    }
++    if (!merged_combined) {
++      record.extents[record.count++] = merged;
++    }
++
++    for (uint32_t i = 0; i < record.count; ++i) {
++      if (record.extents[i].right == right && record.extents[i].bottom == bottom) {
++        record.extents[i].frame = std::max(record.extents[i].frame, frame);
++        return;
++      }
++    }
++    record.extents[record.count++] = {right, bottom, frame};
++  }
++
++  std::vector<Record> records_;
++};
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/vulkan/direct_copy_vulkan.inc b/src/graphics/vulkan/direct_copy_vulkan.inc
+index 8a22481..c893806 100644
+--- a/src/graphics/vulkan/direct_copy_vulkan.inc
++++ b/src/graphics/vulkan/direct_copy_vulkan.inc
+@@ -184,17 +184,8 @@ struct DirectCopyStats {
+ };
+ DirectCopyStats direct_copy_stats;
+ 
+-// The pixels every place in the console's memory was given by copies lately, to know which part of a texture there is
+-// in use.
+-struct CopiedArea {
+-  uint32_t base, format, pitch;
+-  // In this and in the previous period.
+-  uint32_t right[2] = {}, bottom[2] = {};
+-  uint64_t period = 0;
+-};
+-constexpr uint64_t kCopiedAreaFrames = 300;
+-constexpr size_t kMaxCopiedAreas = 256;
+-std::vector<CopiedArea> copied_areas;
++// The extents copied to each place in the console's memory, to know when anything outside a copy was last written.
++CopiedAreas copied_areas;
+ 
+ }  // namespace
+ 
+@@ -212,7 +203,7 @@ std::string VulkanRenderTargetCache::DescribeCopy(const draw_util::ResolveInfo&
+                      resolve_info.copy_dest_info.copy_dest_swap ? " swap" : "");
+ }
+ 
+-bool VulkanRenderTargetCache::NoteCopiedArea(const draw_util::ResolveInfo& resolve_info) {
++std::optional<uint64_t> VulkanRenderTargetCache::NoteCopiedArea(const draw_util::ResolveInfo& resolve_info) {
+   // Copies far from the start of their texture have a base of their own, so they count as reaching everywhere.
+   const uint32_t base = register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
+   const bool moved = resolve_info.copy_dest_base != base;
+@@ -221,32 +212,12 @@ bool VulkanRenderTargetCache::NoteCopiedArea(const draw_util::ResolveInfo& resol
+   const uint32_t bottom = moved ? UINT32_MAX : (at.offset_y_div_8 + resolve_info.height_div_8) << 3;
+   const uint32_t format = uint32_t(resolve_info.copy_dest_info.copy_dest_format);
+   const uint32_t pitch = at.pitch_aligned_div_32;
+-  const uint64_t period = command_processor_.GetCurrentFrame() / kCopiedAreaFrames;
+-  auto area = std::find_if(copied_areas.begin(), copied_areas.end(), [&](const CopiedArea& other) {
+-    return other.base == base && other.format == format && other.pitch == pitch;
+-  });
+-  if (area == copied_areas.end()) {
+-    if (copied_areas.size() >= kMaxCopiedAreas) {
+-      copied_areas.clear();
+-    }
+-    CopiedArea created{base, format, pitch};
+-    // Unknown what was there before.
+-    created.right[1] = created.bottom[1] = UINT32_MAX;
+-    created.period = period;
+-    copied_areas.push_back(created);
+-    area = copied_areas.end() - 1;
+-  }
+-  if (area->period != period) {
+-    const bool next = area->period + 1 == period;
+-    area->right[1] = next ? area->right[0] : 0;
+-    area->bottom[1] = next ? area->bottom[0] : 0;
+-    area->right[0] = area->bottom[0] = 0;
+-    area->period = period;
++  const uint64_t outside_frame =
++      copied_areas.Note(base, format, pitch, right, bottom, command_processor_.GetCurrentFrame());
++  if (moved || at.offset_x_div_8 || at.offset_y_div_8) {
++    return std::nullopt;
+   }
+-  area->right[0] = std::max(area->right[0], right);
+-  area->bottom[0] = std::max(area->bottom[0], bottom);
+-  return !moved && !at.offset_x_div_8 && !at.offset_y_div_8 && right >= std::max(area->right[0], area->right[1]) &&
+-         bottom >= std::max(area->bottom[0], area->bottom[1]);
++  return outside_frame;
+ }
+ 
+ VkPipeline VulkanRenderTargetCache::GetDirectCopyPipeline(uint32_t source, bool source_is_uint, uint32_t dest,
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 0122099..a2ed47d 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -17,6 +17,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <tuple>
+ #include <utility>
+@@ -41,6 +42,7 @@
+ #include <rex/math.h>
+ #include <rex/phone_defaults.h>
+ #include <rex/ui/vulkan/util.h>
++#include "copied_areas.h"
+ #include "pass_timing.h"
+ 
+ REXCVAR_DECLARE(std::string, vulkan_fxaa_scene_shaders);
+@@ -1385,10 +1387,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+           // Invalidate textures and mark the range as scaled if needed.
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
+-          const bool covers_used_area = NoteCopiedArea(resolve_info);
++          const std::optional<uint64_t> outside_written_frame = NoteCopiedArea(resolve_info);
+           if (native_resolve) {
+-            WriteResolveToTextures(resolve_info, texture_cache,
+-                                   covers_used_area && (direct_copies & kDirectCopyFillOutdatedTextures));
++            WriteResolveToTextures(
++                resolve_info, texture_cache,
++                (direct_copies & kDirectCopyFillOutdatedTextures) ? outside_written_frame
++                                                                  : std::nullopt);
+           }
+           SetDispatchDetail({});
+           written_address_out = resolve_info.copy_dest_extent_start;
+@@ -6503,8 +6507,9 @@ bool VulkanRenderTargetCache::IsNativeResolveEligible(const draw_util::ResolveIn
+   return false;
+ }
+ 
+-void VulkanRenderTargetCache::WriteResolveToTextures(const draw_util::ResolveInfo& resolve_info,
+-                                                     VulkanTextureCache& texture_cache, bool covers_used_area) {
++void VulkanRenderTargetCache::WriteResolveToTextures(
++    const draw_util::ResolveInfo& resolve_info, VulkanTextureCache& texture_cache,
++    std::optional<uint64_t> outside_written_frame) {
+   auto fallback = [this](NativeResolveFallback reason) {
+     CountNativeResolveFallback(reason);
+     ReportNativeResolves();
+@@ -6741,7 +6746,7 @@ void VulkanRenderTargetCache::WriteResolveToTextures(const draw_util::ResolveInf
+   }
+   // The depth-only view for depth, the view with the image format for color.
+   write.source_view = render_target.view_depth_color();
+-  write.covers_used_area = covers_used_area;
++  write.outside_written_frame = outside_written_frame;
+   write.dest_x = resolve_info.copy_dest_coordinate_info.offset_x_div_8 << 3;
+   write.dest_y = resolve_info.copy_dest_coordinate_info.offset_y_div_8 << 3;
+   write.width = width;
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index b315a55..55f29cb 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -1952,6 +1952,10 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+     }
+   }
+ 
++  if (load_base) {
++    vulkan_texture.SetLastCompleteFrame(command_processor_.GetCurrentFrame());
++  }
++
+   return true;
+ }
+ 
+@@ -2617,10 +2621,24 @@ void VulkanTextureCache::WriteNativeResolveToTextures(const NativeResolveWrite&
+       ++counts.incompatible;
+       return;
+     }
++    uint32_t texture_width = key.GetWidth();
++    uint32_t texture_height = key.GetHeight();
++    const bool dest_inside = write.dest_x < texture_width && write.dest_y < texture_height;
++    uint32_t width = dest_inside ? std::min(write.width, texture_width - write.dest_x) : 0;
++    uint32_t total_height =
++        dest_inside ? std::min(write.height + write.rest_height, texture_height - write.dest_y) : 0;
++    uint32_t height = std::min(write.height, total_height);
++    uint32_t rest_height = total_height - height;
++    const bool covers_complete_texture =
++        !write.dest_x && !write.dest_y && width == texture_width && total_height == texture_height;
+     auto& vulkan_texture = static_cast<VulkanTexture&>(texture);
++    const bool allow_outdated =
++        vulkan_texture.usage() != VulkanTexture::Usage::kUndefined &&
++        (covers_complete_texture ||
++         (write.outside_written_frame.has_value() &&
++          vulkan_texture.last_complete_frame() > *write.outside_written_frame));
+     // One that never had anything in it is loaded once first.
+-    if (!texture.base_up_to_date_before_resolve() &&
+-        !(write.covers_used_area && vulkan_texture.usage() != VulkanTexture::Usage::kUndefined)) {
++    if (!texture.base_up_to_date_before_resolve() && !allow_outdated) {
+       ++counts.not_up_to_date;
+       return;
+     }
+@@ -2628,17 +2646,10 @@ void VulkanTextureCache::WriteNativeResolveToTextures(const NativeResolveWrite&
+       ++counts.replacement;
+       return;
+     }
+-    uint32_t texture_width = key.GetWidth();
+-    uint32_t texture_height = key.GetHeight();
+-    if (write.dest_x >= texture_width || write.dest_y >= texture_height) {
++    if (!dest_inside) {
+       ++counts.outside;
+       return;
+     }
+-    uint32_t width = std::min(write.width, texture_width - write.dest_x);
+-    uint32_t total_height =
+-        std::min(write.height + write.rest_height, texture_height - write.dest_y);
+-    uint32_t height = std::min(write.height, total_height);
+-    uint32_t rest_height = total_height - height;
+     // The format of the image (the first one in CreateTexture, not signed_separate).
+     const HostFormatPair& host_format = GetHostFormatPair(key);
+     const VkFormat texture_format = host_format.format_unsigned.format != VK_FORMAT_UNDEFINED
+@@ -2862,6 +2873,9 @@ void VulkanTextureCache::WriteNativeResolveToTextures(const NativeResolveWrite&
+                         texture_width, texture_height);
+       }
+ 
++      if (covers_complete_texture) {
++        vulkan_texture.SetLastCompleteFrame(command_processor_.GetCurrentFrame());
++      }
+       MakeTextureUpToDateAndWatch(texture);
+       ++counts.written;
+       return;
+@@ -2909,6 +2923,9 @@ void VulkanTextureCache::WriteNativeResolveToTextures(const NativeResolveWrite&
+     copy_region->extent.height = height * scale_y;
+     copy_region->extent.depth = 1;
+ 
++    if (covers_complete_texture) {
++      vulkan_texture.SetLastCompleteFrame(command_processor_.GetCurrentFrame());
++    }
+     MakeTextureUpToDateAndWatch(texture);
+     ++counts.written;
+   });

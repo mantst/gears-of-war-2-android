@@ -110,4 +110,34 @@ public class GpuDriverInstallerTest {
             assertNotNull(GpuDriverInstaller.installed(files));
         }
     }
+
+    @Test
+    public void bringsBackADriverWhoseReplacementWasCutShort() throws Exception {
+        GpuDriverInstaller.install(new ByteArrayInputStream(
+                driverZip("{\"libraryName\":\"libvulkan_freedreno.so\"}", "libvulkan_freedreno.so")), temp.getRoot());
+        File driver = new File(temp.getRoot(), GpuDriverInstaller.DRIVER_FOLDER);
+        assertTrue(driver.renameTo(new File(temp.getRoot(), GpuDriverInstaller.DRIVER_FOLDER + ".previous")));
+        assertNotNull(GpuDriverInstaller.installed(temp.getRoot()));
+    }
+
+    @Test
+    public void rejectsAMetaFileLargerThan64KiB() throws Exception {
+        String largeMeta = "{\"name\":\"" + "a".repeat(64 * 1024)
+                + "\",\"libraryName\":\"libvulkan_freedreno.so\"}";
+        expectRejected(driverZip(largeMeta, "libvulkan_freedreno.so"));
+    }
+
+    @Test
+    public void trimsAndCleansALongLabel() throws Exception {
+        String longName = "Turnip\\nBuild\\t" + "x".repeat(100);
+        String meta = "{\"name\":\"" + longName + "\",\"driverVersion\":\"Vulkan 1.4\","
+                + "\"libraryName\":\"libvulkan_freedreno.so\"}";
+        GpuDriverInstaller.Driver driver = GpuDriverInstaller.install(
+                new ByteArrayInputStream(driverZip(meta, "libvulkan_freedreno.so")), temp.getRoot());
+        assertEquals(80, driver.label.length());
+        assertTrue(driver.label.startsWith("Turnip Build "));
+        for (int i = 0; i < driver.label.length(); i++) {
+            assertFalse(Character.isISOControl(driver.label.charAt(i)));
+        }
+    }
 }

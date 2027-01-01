@@ -1,0 +1,271 @@
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index ed1b0cb..7cc97dc 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -317,6 +317,7 @@ struct ShadowProbe {
+   uint64_t frame = UINT64_MAX;
+   int32_t mode = 0;
+   bool in_shadow = false;
++  StencilZeroTracker::Surface surface{};  // of the volume
+   uint32_t draws = 0;
+   uint64_t steps[4] = {};
+   uint64_t splits = 0, early = 0;
+@@ -475,6 +476,7 @@ StencilZeroTracker stencil_zero_tracker;
+ struct StencilZeroStats {
+   std::chrono::steady_clock::time_point start{};
+   uint32_t tests_left_out = 0;
++  uint32_t tests_left_out_old_clear = 0;  // the clear to 0 was in an earlier frame
+   // By StencilZeroTracker::Answer.
+   uint32_t tests_kept[4] = {};
+   uint32_t kept_fails_for_zero = 0;
+@@ -544,6 +546,7 @@ uint32_t GetClearRectangles(const RegisterFile& regs, const memory::Memory& memo
+   const uint32_t count = vertex_count / 3;
+   for (uint32_t i = 0; i < count; ++i) {
+     int32_t edges[2][2];
++    uint32_t corners[3] = {};
+     for (uint32_t axis = 0; axis < 2; ++axis) {
+       float at[3];
+       for (uint32_t vertex = 0; vertex < 3; ++vertex) {
+@@ -551,12 +554,27 @@ uint32_t GetClearRectangles(const RegisterFile& regs, const memory::Memory& memo
+                          scale[axis] + offset[axis];
+       }
+       const float low = std::min({at[0], at[1], at[2]}), high = std::max({at[0], at[1], at[2]});
+-      // Two of the three lie on one edge and one on the other. Written so that NaN is refused too.
+-      if (!(low >= -8192.0f && high <= 8192.0f) || !(at[1] == low || at[1] == high)) {
++      // Written so that NaN is refused too.
++      if (!(low >= -8192.0f && high <= 8192.0f)) {
+         return 0;
+       }
++      for (uint32_t vertex = 0; vertex < 3; ++vertex) {
++        if (at[vertex] != low && at[vertex] != high) {
++          return 0;
++        }
++        corners[vertex] |= uint32_t(at[vertex] == high) << axis;
++      }
+       edges[axis][0] = int32_t(std::ceil(low - center));
+       edges[axis][1] = int32_t(std::ceil(high - center));
++      // A pixel at the edge may have its center covered but not all of its samples.
++      if (regs.Get<reg::RB_SURFACE_INFO>().msaa_samples != xenos::MsaaSamples::k1X) {
++        ++edges[axis][0];
++        --edges[axis][1];
++      }
++    }
++    // Only three different corners make a rectangle with straight edges.
++    if (corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2]) {
++      return 0;
+     }
+     rects[i] = {std::max(edges[0][0], scissor.left), std::max(edges[1][0], scissor.top),
+                 std::min(edges[0][1], scissor.right), std::min(edges[1][1], scissor.bottom)};
+@@ -575,10 +593,10 @@ void ReportStencilZero() {
+       return fmt::format("{},{}-{},{}", r.left, r.top, r.right, r.bottom);
+     };
+     REXGPU_INFO(
+-        "STENCILAREAS in 5 s: tests left out {}, kept: not 0 there {}, color there {}, no clear in the frame {}, fails "
++        "STENCILAREAS in 5 s: tests left out {} (old clear {}), kept: not 0 there {}, color there {}, no clear in the frame {}, fails "
+         "for 0 {} | writers {} last {} on {}/{}/{} | clears {} last {} on {}/{}/{} | "
+         "other draws storing 0 {} | last kept {}",
+-        stats.tests_left_out, stats.tests_kept[1], stats.tests_kept[2],
++        stats.tests_left_out, stats.tests_left_out_old_clear, stats.tests_kept[1], stats.tests_kept[2],
+         stats.tests_kept[3], stats.kept_fails_for_zero, stats.writers, rect(stats.last_writer),
+         stats.writer_surface.base, stats.writer_surface.pitch, stats.writer_surface.msaa, stats.clears,
+         rect(stats.last_clear), stats.clear_surface.base, stats.clear_surface.pitch, stats.clear_surface.msaa,
+@@ -5177,6 +5195,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     normalized_depth_control.stencil_enable = 0;
+   }
+   const int32_t stencil_light_mode = REXCVAR_GET(vulkan_stencil_light_mode);
++  // Clears to 0 made by this draw. They count only once it is recorded: on the way there it can still be left out.
++  StencilZeroTracker::Rect stencil_clears[kClearMaxRectangles];
++  uint32_t stencil_clear_count = 0;
+   const bool stencil_only_tested =
+       IsStencilOnlyTested(normalized_depth_control, draw_util::IsPrimitivePolygonal(regs));
+   if (normalized_depth_control.stencil_enable) {
+@@ -5203,13 +5224,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+         if (IsStencilTestPassedForZero(normalized_depth_control, polygonal, front, back)) {
+           const StencilZeroTracker::Rect scissor = GetStencilScissor(regs);
+           const StencilZeroTracker::Answer answer = stencil_zero_tracker.Ask(frame_current_, surface, scissor);
+-          const bool nothing_for_long =
+-              !stencil_nonzero_frame || frame_current_ > stencil_nonzero_frame + kStencilNonZeroFrames;
++          // Time alone proves nothing, what was stored stays there. Without a clear in this frame an older one counts
++          // if nothing has been stored for long and nothing touched these tiles since.
++          const bool old_clear =
++              answer == StencilZeroTracker::Answer::kNoClear &&
++              (!stencil_nonzero_frame || frame_current_ > stencil_nonzero_frame + kStencilNonZeroFrames) &&
++              !stencil_zero_tracker.CountNonZeroTiles(surface, scissor);
+           const bool zero_here =
+               REXCVAR_GET(vulkan_stencil_zero_areas) && answer == StencilZeroTracker::Answer::kZero;
+-          if (nothing_for_long || zero_here) {
++          if (old_clear || zero_here) {
+             normalized_depth_control.stencil_enable = 0;
+             ++stencil_zero_stats.tests_left_out;
++            stencil_zero_stats.tests_left_out_old_clear += old_clear;
+             static bool stencil_skip_logged = false;
+             if (!stencil_skip_logged) {
+               stencil_skip_logged = true;
+@@ -5223,19 +5249,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+           ++stencil_zero_stats.kept_fails_for_zero;
+         }
+       } else if (IsStencilAlwaysSetToZero(normalized_depth_control, front)) {
+-        StencilZeroTracker::Rect rects[kClearMaxRectangles];
+         // A pixel shader could leave pixels out.
+-        const uint32_t count = prim_type == xenos::PrimitiveType::kRectangleList && !pixel_shader
+-                                   ? GetClearRectangles(regs, *memory_, *vertex_shader, index_count, rects)
+-                                   : 0;
+-        for (uint32_t i = 0; i < count; ++i) {
+-          stencil_zero_tracker.ClearedToZero(frame_current_, surface, rects[i]);
+-          stencil_zero_stats.last_clear = rects[i];
+-        }
+-        if (count) {
+-          ++stencil_zero_stats.clears;
+-          stencil_zero_stats.clear_surface = surface;
+-        } else {
++        stencil_clear_count =
++            prim_type == xenos::PrimitiveType::kRectangleList && !pixel_shader
++                ? GetClearRectangles(regs, *memory_, *vertex_shader, index_count, stencil_clears)
++                : 0;
++        if (!stencil_clear_count) {
+           ++stencil_zero_stats.other_zero_writers;
+         }
+       }
+@@ -5310,6 +5329,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   if (shadow_step == ShadowStep::kVolume) {
+     if (!shadow_probe.in_shadow) shadow_probe.draws = 0;
+     shadow_probe.in_shadow = true;
++    shadow_probe.surface = GetStencilSurface(regs);
+   } else if (shadow_step == ShadowStep::kNone) {
+     shadow_probe.in_shadow = false;
+   }
+@@ -5317,6 +5337,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   const bool early_stencil = shadow_step == ShadowStep::kProjection && !normalized_depth_control.z_enable &&
+                              !normalized_depth_control.backface_enable &&
+                              IsStencilOnlyTested(normalized_depth_control, draw_util::IsPrimitivePolygonal(regs)) &&
++                             shadow_probe.surface == GetStencilSurface(regs) &&
+                              REXCVAR_GET(vulkan_shadow_early_stencil);
+   shadow_probe.early += early_stencil;
+   // One such draw follows each volume; anything after it is not known to be a shadow.
+@@ -6056,6 +6077,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+     emit_draw(true);
+   }
+   EndHazeProbe();
++  if (stencil_clear_count) {
++    const StencilZeroTracker::Surface surface = GetStencilSurface(regs);
++    for (uint32_t i = 0; i < stencil_clear_count; ++i) {
++      stencil_zero_tracker.ClearedToZero(frame_current_, surface, stencil_clears[i]);
++      stencil_zero_stats.last_clear = stencil_clears[i];
++    }
++    ++stencil_zero_stats.clears;
++    stencil_zero_stats.clear_surface = surface;
++  }
+   PassTimingDraw();
+   ++guest_pass_draws;
+   ++submission_draws;
+diff --git a/src/graphics/vulkan/depth_probe_vulkan.inc b/src/graphics/vulkan/depth_probe_vulkan.inc
+index 0c7908a..394b89f 100644
+--- a/src/graphics/vulkan/depth_probe_vulkan.inc
++++ b/src/graphics/vulkan/depth_probe_vulkan.inc
+@@ -153,8 +153,7 @@ void VulkanCommandProcessor::DepthProbeDraw() {
+ 
+ void VulkanCommandProcessor::RunDepthProbe(uint32_t written_address, uint32_t written_length) {
+   // Invalidate before any rejection of a replacement scene depth copy.
+-  if (g_host_ao.medium &&
+-      register_file_->Get<reg::RB_COPY_CONTROL>().copy_src_select >= xenos::kMaxColorRenderTargets &&
++  if (register_file_->Get<reg::RB_COPY_CONTROL>().copy_src_select >= xenos::kMaxColorRenderTargets &&
+       register_file_->Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8)
+     g_host_ao.ready = false;
+   uint32_t view_width, view_height;
+diff --git a/src/graphics/vulkan/haze_probe_vulkan.inc b/src/graphics/vulkan/haze_probe_vulkan.inc
+index 4d14892..9d9609a 100644
+--- a/src/graphics/vulkan/haze_probe_vulkan.inc
++++ b/src/graphics/vulkan/haze_probe_vulkan.inc
+@@ -52,7 +52,11 @@ void VulkanCommandProcessor::PrepareHazeProbe() {
+     // Without an answer it counts as seen.
+     const bool answered = probe.get_results(device, probe.pool, probe.oldest, 1, sizeof(pixels), &pixels,
+                                             sizeof(pixels), 0) == VK_SUCCESS;
+-    const bool seen = !answered || pixels >= uint32_t(std::max(REXCVAR_GET(vulkan_haze_min_pixels), 1));
++    // Without exact counts the number only says whether there was any pixel.
++    const uint32_t enough = vulkan_device->properties().occlusionQueryPrecise
++                                ? uint32_t(std::max(REXCVAR_GET(vulkan_haze_min_pixels), 1))
++                                : 1u;
++    const bool seen = !answered || pixels >= enough;
+     depth_probe::PublishHaze(seen);
+     probe.seen += seen;
+     if (++probe.looks % 150 == 1) {
+diff --git a/src/graphics/vulkan/host_ao_vulkan.inc b/src/graphics/vulkan/host_ao_vulkan.inc
+index 3f2ce96..336f9cb 100644
+--- a/src/graphics/vulkan/host_ao_vulkan.inc
++++ b/src/graphics/vulkan/host_ao_vulkan.inc
+@@ -22,7 +22,6 @@ struct HostAo {
+   };
+   Pictures now;
+   std::vector<Pictures> old;  // may still be used by the GPU
+-  uint32_t resizes = 0;
+   VkDescriptorSetLayout set_layouts[kSteps] = {};
+   VkPipelineLayout layouts[kSteps] = {};
+   VkPipeline compute[kApplyStep] = {};
+@@ -180,22 +179,19 @@ bool VulkanCommandProcessor::PrepareHostAoPictures(uint32_t width, uint32_t heig
+     REXGPU_WARN("HOSTAO off: {}", what);
+     return false;
+   };
+-  if (ao.medium) {
+-    // Limit live generations, not lifetime size changes. Reuse completed sets.
+-    for (auto it = ao.old.begin(); it != ao.old.end();) {
+-      if (it->last_submission > GetCompletedSubmission()) { ++it; continue; }
+-      if (it->sizes.width == width && it->sizes.height == height && it->pitch == pitch) {
+-        std::swap(ao.now, *it);
+-        return true;
+-      }
+-      DestroyHostAoPictures(dfn, device, *it);
+-      it = ao.old.erase(it);
++  // Limit live generations, not lifetime size changes. Reuse completed sets.
++  for (auto it = ao.old.begin(); it != ao.old.end();) {
++    if (it->last_submission > GetCompletedSubmission()) { ++it; continue; }
++    if (it->sizes.width == width && it->sizes.height == height && it->pitch == pitch) {
++      std::swap(ao.now, *it);
++      return true;
+     }
+-    if (ao.old.size() >= 3) return false;
++    DestroyHostAoPictures(dfn, device, *it);
++    it = ao.old.erase(it);
+   }
++  if (ao.old.size() >= 3) return false;
+   if (ao.now.pool != VK_NULL_HANDLE) ao.old.push_back(ao.now);
+   ao.now = {};
+-  if (!ao.medium && ++ao.resizes > 64) return failed("the view keeps changing its size");
+   ao.now.sizes = host_ao::GetSizes(width, height);
+   ao.now.pitch = pitch;
+   for (uint32_t i = 0; i < HostAo::kImages; ++i) {
+@@ -294,10 +290,6 @@ void VulkanCommandProcessor::RunHostAo(uint32_t base, uint32_t pitch, uint32_t w
+     return;
+   }
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+-  while (!ao.medium && !ao.old.empty() && ao.old.front().last_submission <= GetCompletedSubmission()) {
+-    DestroyHostAoPictures(vulkan_device->functions(), vulkan_device->device(), ao.old.front());
+-    ao.old.erase(ao.old.begin());
+-  }
+   constexpr VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+   constexpr VkPipelineStageFlags kReaders = kCompute | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+   const auto to_write = [&](HostAo::Image& image) {
+@@ -336,10 +328,8 @@ void VulkanCommandProcessor::RunHostAo(uint32_t base, uint32_t pitch, uint32_t w
+   // Not later: a barrier would break the scene's pass then.
+   SubmitBarriers(true);
+   ao.now.last_submission = GetCurrentSubmission();
+-  if (ao.medium) {
+-    ao.produced_frame = frame_current_;
+-    ao.produced_camera = camera;
+-  }
++  ao.produced_frame = frame_current_;
++  ao.produced_camera = camera;
+   ao.ready = true;
+   if (++ao.computed % 1800 == 1) {
+     REXGPU_INFO("HOSTAO worked out {}, drawn {}, no picture for {}, no camera for {}", ao.computed, ao.applied,
+@@ -358,8 +348,9 @@ bool VulkanCommandProcessor::IsHostAoDraw(uint64_t vertex_shader_hash) const {
+ bool VulkanCommandProcessor::TakeHostAoPicture() {
+   HostAo& ao = g_host_ao;
+   ao.wanted = kHostAoKeepFor;
+-  const bool ready = ao.ready && (!ao.medium ||
+-      (ao.produced_frame == frame_current_ && (!g_native_draw_view || g_native_draw_view == ao.produced_camera)));
++  // Only the picture of this frame and this camera.
++  const bool ready = ao.ready && ao.produced_frame == frame_current_ &&
++                     (!g_native_draw_view || g_native_draw_view == ao.produced_camera);
+   ao.ready = false;
+   ao.no_picture += !ready;
+   return ready;

@@ -74,7 +74,7 @@ Only the rows you changed are written into your `gow2.toml`:
 `%LOCALAPPDATA%\GearsOfWar2PC\gow2.toml` on Windows, `~/.config/gow2/gow2.toml`
 on Linux (a `portable.txt` file next to the executable keeps it there instead).
 On Android the file is
-`Android/data/io.github.mantst.gow2/files/gow2.toml`. Every comment in
+`Android/data/io.github.mantst.g2native/files/gow2.toml`. Every comment in
 the file is kept. Windows paths are written as literal strings.
 
 A build from source and the release zip ship `config/gow2.toml` as
@@ -117,6 +117,7 @@ Platforms: `PC` = Windows and Linux, `Windows` = Windows only, `Android`, `all` 
 | Adaptive frame rate limit | `gow2_fps_cap_adaptive` | on, off | now | all |
 | Field of view | `gow2_fov` | 70 ... 130 (%) | now | all |
 | Aspect ratio | `gow2_widescreen` | automatic, 16:9 (Original), 16:10, 4:3, 21:9, 32:9 | restart | all |
+| Game color filter | `gow2_color_filter` | on (the original's color look), off (plain colors) | now | all |
 | Frame counter | `gow2_show_fps` | off, on (game fps and frame time; top-left, top-center on Android) | now | all |
 | Keep 16:9 shape | `present_letterbox` | on (black bars), off (fill: crop up to 10 % top and bottom, stretch the rest) | now | Android |
 | Display refresh hint | `present_android_frame_rate` | phone default, 30 ... 120 | restart | Android |
@@ -171,31 +172,30 @@ Play or close the menu; quitting the game cancels it. A finished pack shows up i
 away.
 
 
-### Game quality
+### Graphics quality
 
-Graphics includes **Game quality** (**Calidad del juego**) on PC and Android.
+Graphics includes **Graphics quality** (**Calidad gráfica**) on PC and Android.
 The **Quality preset** row offers Low / Medium / High (retail) / Custom. Low
 reduces optional effects and shadow/detail settings; Medium is intermediate;
-High sets all 24 controls to retail values. Individual changes display Custom
+High sets all 23 controls to retail values. Individual changes display Custom
 when they no longer match a preset. Each row needs a restart. These new rows
 have host-test coverage; the earlier in-game checks at the top of this page do
 not validate the new quality controls or their visual/performance effects.
 
 | Row | Key | Values | Applies | Platforms |
 |---|---|---|---|---|
-| Quality preset | menu action over the 24 keys below | Low, Medium, High (retail), Custom | restart | all |
+| Quality preset | menu action over the 23 keys below | Low, Medium, High (retail), Custom | restart | all |
 | Render scale | `gow2_render_scale` | 100 % (native), 85 %, 75 %, 50 % (75 % on phones) | restart | all |
 | Object shadows | `gow2_gfx_light_environment_shadows` | auto, on, off | restart | all |
 | Dynamic shadows | `gow2_gfx_dynamic_shadows` | auto, on, off | restart | all |
 | Dynamic lights | `gow2_gfx_dynamic_lights` | auto, on, off | restart | all |
 | Composite dynamic lights | `gow2_gfx_composite_dynamic_lights` | auto, on, off | restart | all |
-| Bloom | `gow2_gfx_bloom` | auto, on, off | restart | all |
-| High quality bloom | `gow2_gfx_use_high_quality_bloom` | auto, on, off | restart | all |
-| Motion blur | `gow2_gfx_motion_blur` | auto, on, off | restart | all |
-| Depth of field | `gow2_gfx_depth_of_field` | auto, on, off | restart | all |
-| Ambient occlusion | `gow2_gfx_ambient_occlusion` | auto, on, off | restart | all |
+| Bloom | `gow2_gfx_bloom` | auto, on, off | now | all |
+| Motion blur | `gow2_gfx_motion_blur` | auto, off, low, on (shown as High) | restart | all |
+| Depth of field | `gow2_gfx_depth_of_field` | auto, off, low, on (shown as High) | now | all |
+| Ambient occlusion | `gow2_gfx_ambient_occlusion` | auto, off, medium, on (Android: Off, Medium, High) | restart | all |
 | Lens flares | `gow2_gfx_lens_flares` | auto, on, off | restart | all |
-| Distortion | `gow2_gfx_distortion` | auto, on, off | restart | all |
+| Heat haze | `gow2_gfx_distortion` | auto, on, off | now | all |
 | Static decals | `gow2_gfx_static_decals` | auto, on, off | restart | all |
 | Dynamic decals | `gow2_gfx_dynamic_decals` | auto, on, off | restart | all |
 | Fog volumes | `gow2_gfx_fog_volumes` | auto, on, off | restart | all |

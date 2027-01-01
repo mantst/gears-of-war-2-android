@@ -50,4 +50,31 @@ public class GamePathsTest {
 
         assertTrue(paths.isGameInstalled());
     }
+
+    @Test
+    public void isGameInstalledRecoversPreviousFolder() throws IOException {
+        File data = temporaryFolder.newFolder("files");
+        GamePaths paths = new GamePaths(data, temporaryFolder.newFolder("cache"));
+        File previous = new File(data, "game.previous");
+        assertTrue(previous.mkdirs());
+        assertTrue(new File(previous, "default.xex").createNewFile());
+
+        assertTrue(paths.isGameInstalled());
+        assertTrue(new File(paths.gameDir(), "default.xex").isFile());
+        assertFalse(previous.exists());
+    }
+
+    @Test
+    public void isGameInstalledRemovesLeftoverPreviousFolder() throws IOException {
+        File data = temporaryFolder.newFolder("files");
+        GamePaths paths = new GamePaths(data, temporaryFolder.newFolder("cache"));
+        assertTrue(paths.gameDir().mkdirs());
+        assertTrue(new File(paths.gameDir(), "default.xex").createNewFile());
+        File previous = new File(data, "game.previous");
+        assertTrue(previous.mkdirs());
+        assertTrue(new File(previous, "old.xex").createNewFile());
+
+        assertTrue(paths.isGameInstalled());
+        assertFalse(previous.exists());
+    }
 }

@@ -1,0 +1,389 @@
+diff --git a/include/rex/graphics/util/stencil_zero_tracker.h b/include/rex/graphics/util/stencil_zero_tracker.h
+new file mode 100644
+index 00000000..09a409c2
+--- /dev/null
++++ b/include/rex/graphics/util/stencil_zero_tracker.h
+@@ -0,0 +1,147 @@
++/**
++ ******************************************************************************
++ * ReXGlue SDK                                                                *
++ ******************************************************************************
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace rex::graphics {
++
++// Knows where the stencil may hold anything but 0, from the draws and clears in the order the game makes them. Draws
++// that may store more than 0 add the area they can touch, clears to 0 take their area away. Anything uncertain is
++// taken as not 0, and a surface counts as 0 only after a clear to 0 in the same frame.
++class StencilZeroTracker {
++ public:
++  // The place of the depth buffer and its layout. The areas of two surfaces can't be compared.
++  struct Surface {
++    uint32_t base = 0;
++    uint32_t pitch = 0;
++    uint32_t msaa = 0;
++    bool operator==(const Surface& other) const {
++      return base == other.base && pitch == other.pitch && msaa == other.msaa;
++    }
++  };
++
++  // Pixels, the right and the bottom edge are outside.
++  struct Rect {
++    int32_t left = 0, top = 0, right = 0, bottom = 0;
++    bool Empty() const { return left >= right || top >= bottom; }
++    bool Overlaps(const Rect& other) const {
++      return std::max(left, other.left) < std::min(right, other.right) &&
++             std::max(top, other.top) < std::min(bottom, other.bottom);
++    }
++  };
++
++  enum class Answer { kZero, kNotZero, kOtherSurface, kNoClear };
++
++  static constexpr size_t kMaxRects = 32;
++
++  static constexpr Rect kEverywhere{0, 0, 1 << 20, 1 << 20};
++
++  void MayStoreNonZero(const Surface& surface, const Rect& rect) {
++    if (rect.Empty()) {
++      return;
++    }
++    for (const Area& area : areas_) {
++      if (area.surface == surface && Contains(area.rect, rect)) {
++        return;
++      }
++    }
++    areas_.push_back({surface, rect});
++    LimitAreas();
++  }
++
++  // Only for clears that surely set every sample of the area to 0.
++  void ClearedToZero(uint64_t frame, const Surface& surface, const Rect& rect) {
++    if (rect.Empty()) {
++      return;
++    }
++    if (frame != clear_frame_) {
++      clear_frame_ = frame;
++      cleared_.clear();
++    }
++    if (std::find(cleared_.begin(), cleared_.end(), surface) == cleared_.end()) {
++      cleared_.push_back(surface);
++    }
++    std::vector<Area> left_over;
++    for (const Area& area : areas_) {
++      if (!(area.surface == surface) || !area.rect.Overlaps(rect)) {
++        left_over.push_back(area);
++        continue;
++      }
++      const Rect& a = area.rect;
++      const int32_t top = std::max(a.top, rect.top), bottom = std::min(a.bottom, rect.bottom);
++      const Rect parts[] = {{a.left, a.top, a.right, top},
++                            {a.left, bottom, a.right, a.bottom},
++                            {a.left, top, rect.left, bottom},
++                            {rect.right, top, a.right, bottom}};
++      for (const Rect& part : parts) {
++        if (!part.Empty()) {
++          left_over.push_back({surface, part});
++        }
++      }
++    }
++    areas_.swap(left_over);
++    LimitAreas();
++  }
++
++  Answer Ask(uint64_t frame, const Surface& surface, const Rect& rect) const {
++    if (frame != clear_frame_ || std::find(cleared_.begin(), cleared_.end(), surface) == cleared_.end()) {
++      return Answer::kNoClear;
++    }
++    for (const Area& area : areas_) {
++      if (!(area.surface == surface)) {
++        return Answer::kOtherSurface;
++      }
++      if (area.rect.Overlaps(rect)) {
++        return Answer::kNotZero;
++      }
++    }
++    return Answer::kZero;
++  }
++
++  size_t area_count() const { return areas_.size(); }
++
++ private:
++  struct Area {
++    Surface surface;
++    Rect rect;
++  };
++
++  static bool Contains(const Rect& outer, const Rect& inner) {
++    return outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right &&
++           outer.bottom >= inner.bottom;
++  }
++
++  // Too many to keep apart: one area per surface around all of its areas. Never makes anything 0 that wasn't.
++  void LimitAreas() {
++    if (areas_.size() <= kMaxRects) {
++      return;
++    }
++    std::vector<Area> merged;
++    for (const Area& area : areas_) {
++      auto same = std::find_if(merged.begin(), merged.end(),
++                               [&](const Area& other) { return other.surface == area.surface; });
++      if (same == merged.end()) {
++        merged.push_back(area);
++        continue;
++      }
++      same->rect = {std::min(same->rect.left, area.rect.left), std::min(same->rect.top, area.rect.top),
++                    std::max(same->rect.right, area.rect.right),
++                    std::max(same->rect.bottom, area.rect.bottom)};
++    }
++    areas_.swap(merged);
++  }
++
++  std::vector<Area> areas_;
++  std::vector<Surface> cleared_;
++  uint64_t clear_frame_ = 0;
++};
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 5834754b..4237196a 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -32,6 +32,7 @@
+ #include <rex/logging.h>
+ #include <rex/math.h>
+ #include <rex/graphics/util/draw.h>
++#include <rex/graphics/util/stencil_zero_tracker.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/pipeline/shader/shader.h>
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
+@@ -206,6 +207,10 @@ REXCVAR_DEFINE_INT32(vulkan_stencil_light_mode, REX_PHONE_DEFAULT(20, 0), "GPU/V
+                      "stencil test if it passes for 0 and the game wrote only 0 for a while")
+     .range(0, 31)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(vulkan_stencil_zero_areas, REX_PHONE_DEFAULT(true, false), "GPU/Vulkan",
++                    "With 16 in vulkan_stencil_light_mode: follow which area of the stencil may hold more than 0 "
++                    "through the draws and clears of each frame, so lights stay without the test when shadows use it")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ REXCVAR_DEFINE_INT32(vulkan_guest_pass_limit, 0, "GPU/Vulkan",
+                      "End each pass after N guest draws, 0 disables")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -405,12 +410,138 @@ void NoteStencilNonZero(uint64_t frame, const char* source) {
+   stencil_nonzero_frame = frame;
+ }
+ 
++// Where the stencil may hold more than 0 right now.
++StencilZeroTracker stencil_zero_tracker;
++
++struct StencilZeroStats {
++  std::chrono::steady_clock::time_point start{};
++  uint32_t tests_left_out = 0;
++  uint32_t left_out_beside_shadows = 0;
++  // By StencilZeroTracker::Answer.
++  uint32_t tests_kept[4] = {};
++  uint32_t kept_fails_for_zero = 0;
++  uint32_t writers = 0;
++  uint32_t clears = 0;
++  uint32_t other_zero_writers = 0;
++  StencilZeroTracker::Rect last_writer{}, last_clear{}, last_kept{};
++  StencilZeroTracker::Surface writer_surface{}, clear_surface{};
++};
++StencilZeroStats stencil_zero_stats;
++
++StencilZeroTracker::Surface GetStencilSurface(const RegisterFile& regs) {
++  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
++  return {uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_base), uint32_t(surface_info.surface_pitch),
++          uint32_t(surface_info.msaa_samples)};
++}
++
++// Everything the draw can touch at most.
++StencilZeroTracker::Rect GetStencilScissor(const RegisterFile& regs) {
++  draw_util::Scissor scissor;
++  draw_util::GetScissor(regs, scissor);
++  return {int32_t(scissor.offset[0]), int32_t(scissor.offset[1]),
++          int32_t(scissor.offset[0] + scissor.extent[0]), int32_t(scissor.offset[1] + scissor.extent[1])};
++}
++
++// Whether every sample the draw covers gets 0 in the stencil, whatever the depth there is.
++bool IsStencilAlwaysSetToZero(reg::RB_DEPTHCONTROL depth_control, reg::RB_STENCILREFMASK front) {
++  auto zero = [&](xenos::StencilOp op) {
++    return op == xenos::StencilOp::kZero ||
++           (op == xenos::StencilOp::kReplace && !(front.stencilref & front.stencilwritemask));
++  };
++  return depth_control.stencil_enable && front.stencilwritemask == 0xFF &&
++         depth_control.stencilfunc == xenos::CompareFunction::kAlways && zero(depth_control.stencilzpass) &&
++         (!depth_control.z_enable || depth_control.zfunc == xenos::CompareFunction::kAlways ||
++          zero(depth_control.stencilzfail));
++}
++
++// The rectangles of the game's own clear function (D3DDevice_Clear), known by its vertex shader: positions in pixels
++// that only go through the viewport.
++constexpr uint64_t kClearVertexShader = UINT64_C(0x1E6883FCCDE1F688);
++constexpr uint32_t kClearStrideWords = 7;
++constexpr uint32_t kClearMaxRectangles = 8;
++
++uint32_t GetClearRectangles(const RegisterFile& regs, const memory::Memory& memory, const VulkanShader& vertex_shader,
++                            uint32_t vertex_count, StencilZeroTracker::Rect (&rects)[kClearMaxRectangles]) {
++  if (vertex_shader.ucode_data_hash() != kClearVertexShader || !vertex_count || vertex_count % 3 ||
++      vertex_count / 3 > kClearMaxRectangles || vertex_shader.vertex_bindings().size() != 1 ||
++      vertex_shader.vertex_bindings().front().stride_words != kClearStrideWords ||
++      regs.Get<reg::VGT_DRAW_INITIATOR>().source_select != xenos::SourceSelect::kAutoIndex ||
++      regs.Get<reg::VGT_INDX_OFFSET>().indx_offset) {
++    return 0;
++  }
++  const xenos::xe_gpu_vertex_fetch_t fetch =
++      regs.GetVertexFetch(vertex_shader.vertex_bindings().front().fetch_constant);
++  const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
++  if (fetch.size < vertex_count * kClearStrideWords || fetch.endian != xenos::Endian::k8in32 ||
++      !vte.vport_x_scale_ena || !vte.vport_x_offset_ena || !vte.vport_y_scale_ena || !vte.vport_y_offset_ena) {
++    return 0;
++  }
++  const auto* words = memory.TranslatePhysical<const uint32_t*>(fetch.address << 2);
++  const float scale[2] = {regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE),
++                          regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)};
++  const float offset[2] = {regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET),
++                           regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)};
++  const float center = regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero ? 0.0f : 0.5f;
++  const StencilZeroTracker::Rect scissor = GetStencilScissor(regs);
++  const uint32_t count = vertex_count / 3;
++  for (uint32_t i = 0; i < count; ++i) {
++    int32_t edges[2][2];
++    for (uint32_t axis = 0; axis < 2; ++axis) {
++      float at[3];
++      for (uint32_t vertex = 0; vertex < 3; ++vertex) {
++        at[vertex] = std::bit_cast<float>(rex::byte_swap(words[(i * 3 + vertex) * kClearStrideWords + axis])) *
++                         scale[axis] + offset[axis];
++      }
++      const float low = std::min({at[0], at[1], at[2]}), high = std::max({at[0], at[1], at[2]});
++      // Two of the three lie on one edge and one on the other. Written so that NaN is refused too.
++      if (!(low >= -8192.0f && high <= 8192.0f) || !(at[1] == low || at[1] == high)) {
++        return 0;
++      }
++      edges[axis][0] = int32_t(std::ceil(low - center));
++      edges[axis][1] = int32_t(std::ceil(high - center));
++    }
++    rects[i] = {std::max(edges[0][0], scissor.left), std::max(edges[1][0], scissor.top),
++                std::min(edges[0][1], scissor.right), std::min(edges[1][1], scissor.bottom)};
++  }
++  return count;
++}
++
++void ReportStencilZero() {
++  StencilZeroStats& stats = stencil_zero_stats;
++  const auto now = std::chrono::steady_clock::now();
++  if (now - stats.start < std::chrono::seconds(5)) {
++    return;
++  }
++  if (stats.start != std::chrono::steady_clock::time_point{} && REXCVAR_GET(vulkan_android_pass_timing)) {
++    auto rect = [](const StencilZeroTracker::Rect& r) {
++      return fmt::format("{},{}-{},{}", r.left, r.top, r.right, r.bottom);
++    };
++    REXGPU_INFO(
++        "STENCILAREAS in 5 s: tests left out {} ({} with shadows elsewhere), kept: not 0 there {}, other surface {}, no "
++        "clear in the frame {}, fails for 0 {} | writers {} last {} on {}/{}/{} | clears {} last {} on {}/{}/{} | "
++        "other draws storing 0 {} | last kept {} | areas {}",
++        stats.tests_left_out, stats.left_out_beside_shadows, stats.tests_kept[1], stats.tests_kept[2],
++        stats.tests_kept[3], stats.kept_fails_for_zero, stats.writers, rect(stats.last_writer),
++        stats.writer_surface.base, stats.writer_surface.pitch, stats.writer_surface.msaa, stats.clears,
++        rect(stats.last_clear), stats.clear_surface.base, stats.clear_surface.pitch, stats.clear_surface.msaa,
++        stats.other_zero_writers, rect(stats.last_kept), stencil_zero_tracker.area_count());
++  }
++  stats = {};
++  stats.start = now;
++}
++
+ // The end timestamp of a compute dispatch between passes. Timestamps are numbered in the order they
+ // are recorded, so its time, with the barriers and copies before it, starts at end_query - 1.
+ struct DispatchTimingRecord {
+   DispatchSource source;
+   uint32_t end_query;
++  // Index in dispatch_details.
++  uint32_t detail;
+ };
++// What dispatches can belong to. 0 is nothing.
++std::vector<std::string> dispatch_details{std::string()};
++uint32_t current_dispatch_detail = 0;
++constexpr size_t kMaxDispatchDetails = 512;
+ 
+ struct PassTimingSlot {
+   VkQueryPool pool = VK_NULL_HANDLE;
+@@ -4876,18 +5007,56 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       normalized_depth_control.stencil_enable = 0;
+     }
+     if (stencil_light_mode & 16) {
++      // Followed with the switch off as well, so it can be turned on at any time.
++      ReportStencilZero();
+       const bool polygonal = draw_util::IsPrimitivePolygonal(regs);
++      const StencilZeroTracker::Surface surface = GetStencilSurface(regs);
+       if (CanStencilBecomeNonZero(normalized_depth_control, polygonal, front, back)) {
+         NoteStencilNonZero(frame_current_, "a draw");
+-      } else if (stencil_only_tested &&
+-                 (!stencil_nonzero_frame ||
+-                  frame_current_ > stencil_nonzero_frame + kStencilNonZeroFrames) &&
+-                 IsStencilTestPassedForZero(normalized_depth_control, polygonal, front, back)) {
+-        normalized_depth_control.stencil_enable = 0;
+-        static bool stencil_skip_logged = false;
+-        if (!stencil_skip_logged) {
+-          stencil_skip_logged = true;
+-          REXGPU_INFO("STENCILZERO first stencil test skipped in frame {}", frame_current_);
++        const StencilZeroTracker::Rect scissor = GetStencilScissor(regs);
++        stencil_zero_tracker.MayStoreNonZero(surface, scissor);
++        ++stencil_zero_stats.writers;
++        stencil_zero_stats.last_writer = scissor;
++        stencil_zero_stats.writer_surface = surface;
++      } else if (stencil_only_tested) {
++        if (IsStencilTestPassedForZero(normalized_depth_control, polygonal, front, back)) {
++          const StencilZeroTracker::Rect scissor = GetStencilScissor(regs);
++          const StencilZeroTracker::Answer answer = stencil_zero_tracker.Ask(frame_current_, surface, scissor);
++          const bool nothing_for_long =
++              !stencil_nonzero_frame || frame_current_ > stencil_nonzero_frame + kStencilNonZeroFrames;
++          const bool zero_here =
++              REXCVAR_GET(vulkan_stencil_zero_areas) && answer == StencilZeroTracker::Answer::kZero;
++          if (nothing_for_long || zero_here) {
++            normalized_depth_control.stencil_enable = 0;
++            ++stencil_zero_stats.tests_left_out;
++            stencil_zero_stats.left_out_beside_shadows += stencil_zero_tracker.area_count() ? 1 : 0;
++            static bool stencil_skip_logged = false;
++            if (!stencil_skip_logged) {
++              stencil_skip_logged = true;
++              REXGPU_INFO("STENCILZERO first stencil test skipped in frame {}", frame_current_);
++            }
++          } else {
++            ++stencil_zero_stats.tests_kept[size_t(answer)];
++            stencil_zero_stats.last_kept = scissor;
++          }
++        } else {
++          ++stencil_zero_stats.kept_fails_for_zero;
++        }
++      } else if (IsStencilAlwaysSetToZero(normalized_depth_control, front)) {
++        StencilZeroTracker::Rect rects[kClearMaxRectangles];
++        // A pixel shader could leave pixels out.
++        const uint32_t count = prim_type == xenos::PrimitiveType::kRectangleList && !pixel_shader
++                                   ? GetClearRectangles(regs, *memory_, *vertex_shader, index_count, rects)
++                                   : 0;
++        for (uint32_t i = 0; i < count; ++i) {
++          stencil_zero_tracker.ClearedToZero(frame_current_, surface, rects[i]);
++          stencil_zero_stats.last_clear = rects[i];
++        }
++        if (count) {
++          ++stencil_zero_stats.clears;
++          stencil_zero_stats.clear_surface = surface;
++        } else {
++          ++stencil_zero_stats.other_zero_writers;
+         }
+       }
+     }
+@@ -5859,6 +6028,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+   if (register_file_->Get<reg::RB_COPY_CONTROL>().depth_clear_enable &&
+       ((*register_file_)[XE_GPU_REG_RB_DEPTH_CLEAR] & 0xFF)) {
+     NoteStencilNonZero(frame_current_, "a clear");
++    stencil_zero_tracker.MayStoreNonZero(GetStencilSurface(*register_file_), StencilZeroTracker::kEverywhere);
+   }
+ 
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));

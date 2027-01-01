@@ -566,7 +566,7 @@ void TestScale() {
   model.SetSettings(settings);
   const auto controls = model.Controls(0);
   const float expected_r = 0.085f * 0.8f * kH * 1.5f;
-  CHECK("scale_count", controls.size() == kControlCount, "one view per control");
+  CHECK("scale_count", controls.size() == kControlCount - 1, "one view per button");
   CHECK("scale_radius", std::abs(controls[0].radius - expected_r) < 0.01f, "radius matches");
   model.PointerDown(1, kRtX - 1.1f * expected_r, kRtY, 0);
   CHECK("scale_hit_slop", Poll(model, 0).right_trigger == 255, "RT pressed inside slop");
@@ -601,7 +601,7 @@ void TestStickView() {
   const StickView idle = model.Stick();
   CHECK("stick_view_idle_active", !idle.active, "idle stick inactive");
   CHECK("stick_view_idle_base_x", std::abs(idle.base_x - 0.17f * kW) < 0.01f, "idle base_x");
-  CHECK("stick_view_idle_base_y", std::abs(idle.base_y - 0.72f * kH) < 0.01f, "idle base_y");
+  CHECK("stick_view_idle_base_y", std::abs(idle.base_y - 0.7996f * kH) < 0.01f, "idle base_y");
   const float r = 0.10f * kH;
   model.PointerDown(1, 0.20f * kW, 0.70f * kH, 0);
   model.PointerMove(1, 0.20f * kW + 0.5f * r, 0.70f * kH - 0.5f * r, 10);
@@ -663,10 +663,75 @@ void TestLayoutInGame() {
   model.ReleaseAll();
   model.PointerDown(1, 0.9462f * kW, 0.4284f * kH, 2000);
   CHECK("hidden_button_dead", (model.Sample(kState, 2010).buttons & button::kY) == 0, "Y pressed");
-  CHECK("hidden_not_drawn", model.Controls(2010).size() == kControlCount - 1, "count");
+  CHECK("hidden_not_drawn", model.Controls(2010).size() == kControlCount - 2, "count");
   layout[Index(ControlId::kFire)].scale = 2.0f;
   model.SetLayout(layout);
   CHECK("own_size", Near(ViewOf(model.Controls(3000), ControlId::kFire).radius, 2.0f * 0.085f * kH, 0.1f), "radius");
+}
+
+void TestMovedStick() {
+  // Moved within the left side, larger: drawn there, full deflection further out.
+  TouchModel model = MakeModel();
+  Layout layout = DefaultPlacements();
+  layout[Index(ControlId::kMove)] = {.x = 0.30f, .y = 0.60f, .scale = 1.5f};
+  model.SetLayout(layout);
+  CHECK("stick_moved", Near(model.Stick().base_x, 0.30f * kW, 0.1f) && Near(model.Stick().base_y, 0.60f * kH, 0.1f), "");
+  CHECK("stick_resized", Near(model.Stick().radius, 0.15f * kH, 0.1f), "");
+  model.PointerDown(1, 0.30f * kW, 0.60f * kH, 0);
+  model.PointerMove(1, 0.30f * kW + 0.075f * kH, 0.60f * kH, 10);
+  CHECK("stick_resized_half", std::abs(Poll(model, 10).thumb_lx - 16384) <= 2, "half way");
+  // On the right: the two sides swap.
+  TouchModel right = MakeModel();
+  layout[Index(ControlId::kMove)] = {.x = 0.70f, .y = 0.60f};
+  right.SetLayout(layout);
+  right.PointerDown(1, 0.70f * kW, 0.60f * kH, 0);
+  CHECK("stick_right_side", right.Stick().active, "no stick");
+  right.PointerUp(1, 5);
+  right.PointerDown(1, 0.30f * kW, 0.70f * kH, 10);
+  CHECK("look_left_side", !right.Stick().active, "still the stick");
+  // In the middle it works on itself, though that is the look side.
+  TouchModel middle = MakeModel();
+  layout[Index(ControlId::kMove)] = {.x = 0.45f, .y = 0.60f};
+  middle.SetLayout(layout);
+  middle.PointerDown(1, 0.46f * kW, 0.60f * kH, 0);
+  CHECK("stick_middle", middle.Stick().active, "no stick");
+  // Hidden: not drawn at rest, still there for the finger.
+  TouchModel hidden = MakeModel();
+  layout = DefaultPlacements();
+  layout[Index(ControlId::kMove)].visible = false;
+  hidden.SetLayout(layout);
+  CHECK("hidden_stick_not_drawn", !hidden.Stick().visible, "drawn");
+  hidden.PointerDown(1, 0.17f * kW, 0.72f * kH, 0);
+  CHECK("hidden_stick_works", hidden.Stick().active && hidden.Stick().visible, "dead");
+  // The editor finds it, and the text keeps it.
+  LayoutEditor editor(DefaultPlacements(), kW, kH, 1.0f);
+  editor.PointerDown(0.17f * kW, 0.72f * kH);
+  CHECK("editor_selects_stick", editor.has_selection() && editor.selected() == ControlId::kMove, "not selected");
+  editor.PointerMove(0.25f * kW, 0.65f * kH);
+  editor.PointerUp();
+  CHECK("stick_saved", FormatLayout(editor.layout()) == "move=2500,7296,100,1;", FormatLayout(editor.layout()));
+  const auto stick = ViewOf(LayoutEditor(DefaultPlacements(), kW, kH, 1.0f).Controls(), ControlId::kMove);
+  const auto down = ViewOf(LayoutEditor(DefaultPlacements(), kW, kH, 1.0f).Controls(), ControlId::kDpadDown);
+  const float above = stick.y - stick.radius - (down.y + down.radius * ShapeOf(ControlId::kDpadDown).half_height);
+  const auto all = LayoutEditor(DefaultPlacements(), kW, kH, 1.0f).Controls();
+  const auto same = [&](ControlId a, ControlId b) { return Near(ViewOf(all, a).radius, ViewOf(all, b).radius, 0.01f); };
+  CHECK("same_size_shoulders", same(ControlId::kLeftShoulder, ControlId::kRightShoulder), "");
+  CHECK("same_size_triggers", same(ControlId::kFire, ControlId::kAim) && same(ControlId::kFire, ControlId::kAimFire), "");
+  CHECK("same_size_face", same(ControlId::kA, ControlId::kB) && same(ControlId::kA, ControlId::kX) &&
+        same(ControlId::kA, ControlId::kY), "");
+  bool apart = true;  // no two buttons touch
+  for (const auto& a : all)
+    for (const auto& b : all)
+      if (a.id < b.id && std::hypot(a.x - b.x, a.y - b.y) < a.radius + b.radius) apart = false;
+  CHECK("buttons_apart", apart, "overlap");
+  CHECK("stick_gaps_equal", Near(above, kH - stick.y - stick.radius, 1.0f), std::to_string(above));
+  CHECK("stick_loaded", FormatLayout(ParseLayout("move=2500,6500,100,1")) == "move=2500,6500,100,1;", "");
+  // A wide button stays on the screen with its corners.
+  editor.PointerDown(0.7821f * kW, 0.0656f * kH);
+  editor.PointerMove(-500.f, 0.5f * kH);
+  editor.PointerUp();
+  const auto back = ViewOf(editor.Controls(), ControlId::kBack);
+  CHECK("wide_button_inside", Near(back.x, 1.2f * back.radius, 0.5f), std::to_string(back.x));
 }
 
 void TestEditorDrag() {
@@ -781,6 +846,7 @@ int main() {
   TestFreshModelIsNeutral();
   TestSecondStickFingerInert();
   TestStickView();
+  TestMovedStick();
   TestLayoutText();
   TestLayoutBadText();
   TestLayoutInGame();

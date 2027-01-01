@@ -176,6 +176,34 @@ void TestQuitHold() {
   Expect(progress.QuitHoldProgress(800) == 0.f, "quit hold progress is zero when released");
 }
 
+void TestChosenChord() {
+  PadReader reader;
+  Expect(!reader.ToggleChord({0x00C0}, 0, true, false), "the sticks do nothing when only the buttons are chosen");
+  reader.ToggleChord({}, 10);
+  Expect(reader.ToggleChord({0x00C0}, 20, false, true), "the sticks open when they are chosen");
+  reader.ToggleChord({}, 30);
+  reader.ToggleChord({0x0030}, 40, false, true);
+  Expect(!reader.ToggleChord({0x0030}, 900, false, true), "the buttons do nothing when only the sticks are chosen");
+}
+
+void TestOpenHold() {
+  PadReader hold;
+  Expect(!hold.OpenHold({0x0020}, 0, true) && !hold.OpenHold({0x0020}, 999, true), "view hold waits a second");
+  Expect(hold.OpenHold({0x0020}, 1000, true) && !hold.OpenHold({0x0020}, 3000, true), "view hold opens once");
+  Expect(!hold.OpenHold({}, 3100, true) && !hold.OpenHold({0x0020}, 3200, true) && !hold.OpenHold({}, 3500, true),
+         "a short view press opens nothing");
+  Expect(!hold.OpenHold({0x0020}, 4000, true) && !hold.OpenHold({0x0021}, 4500, true) &&
+             !hold.OpenHold({0x0020}, 9000, true), "view with another button opens nothing");
+  hold.OpenHold({}, 9100, true);
+  Expect(!hold.OpenHold({0x0020}, 9200, false) && !hold.OpenHold({0x0020}, 11000, true),
+         "view held while it is not allowed opens nothing");
+  hold.Reset({0x0020});
+  Expect(!hold.OpenHold({0x0020}, 12000, true) && !hold.OpenHold({0x0020}, 14000, true),
+         "view held over a reset opens nothing");
+  Expect(hold.Update({0x0020}, 14000).empty() && hold.Update({0x0020}, 15000).empty(),
+         "the hold that opened the menu does not quit the game");
+}
+
 void TestComboJustPressed() {
   Expect(ComboJustPressed(0x0000, 0x0021, "back_dpad_up"), "back plus dpad up press edge fires");
   Expect(!ComboJustPressed(0x0021, 0x0021, "back_dpad_up"), "held back plus dpad up does not fire");
@@ -193,6 +221,8 @@ int main() {
   TestDirections();
   TestSuppressionAndReset();
   TestQuitHold();
+  TestChosenChord();
+  TestOpenHold();
   TestComboJustPressed();
   std::printf("options_input_test: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

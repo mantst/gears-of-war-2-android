@@ -1,0 +1,241 @@
+diff --git a/include/rex/graphics/vulkan/pipeline_cache.h b/include/rex/graphics/vulkan/pipeline_cache.h
+index 9861802..cde36ee 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache.h
++++ b/include/rex/graphics/vulkan/pipeline_cache.h
+@@ -74,6 +74,9 @@ class VulkanPipelineCache {
+   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
+                                bool blocking);
+   void ShutdownShaderStorage();
++  // Steps of InitializeShaderStorage (shaders to translate and pipelines to create), for any thread. There is one
++  // pipeline cache at a time.
++  static void GetShaderStorageProgress(uint32_t& done, uint32_t& total);
+   void EndSubmission();
+ 
+   VulkanShader* LoadShader(xenos::ShaderType shader_type, const uint32_t* host_address,
+diff --git a/include/rex/ui/loading_progress.h b/include/rex/ui/loading_progress.h
+new file mode 100644
+index 0000000..0fc302b
+--- /dev/null
++++ b/include/rex/ui/loading_progress.h
+@@ -0,0 +1,10 @@
++// How far the start is with preparing the shaders, for a message on the screen.
++#pragma once
++
++namespace rex::ui {
++
++// From 0 to 1, or negative while there is nothing to show.
++float LoadingProgress();
++void SetLoadingProgress(float progress);
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/window.h b/include/rex/ui/window.h
+index 934184c..01f808d 100644
+--- a/include/rex/ui/window.h
++++ b/include/rex/ui/window.h
+@@ -364,6 +364,10 @@ class Window {
+ 
+   void SetPresenter(Presenter* presenter);
+ 
++  // For long work on the UI thread that paints by itself: handles that the app left the screen or came back (Android), all
++  // other events stay queued. Waits while the app is away.
++  virtual void HandleSurfaceEventsNow() {}
++
+   // Request repainting of the surface. Can be called from non-UI threads as
+   // long as they know the Surface exists and isn't in the middle of being
+   // changed to another (the synchronization of this fact between the UI thread
+diff --git a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
+index bc3e7e5..5452497 100644
+--- a/include/rex/ui/window_sdl.h
++++ b/include/rex/ui/window_sdl.h
+@@ -46,6 +46,7 @@ class WindowSDL final : public Window {
+   void HandlePaintEvent();
+ #if REX_PLATFORM_ANDROID
+   void HandleTouchEvent(SDL_Event& event);
++  void HandleSurfaceEventsNow() override;
+ #endif
+ 
+  protected:
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index 0c05c90..2130a26 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -32,12 +32,17 @@
+ #if REX_HAS_D3D12
+ #include <rex/graphics/d3d12/command_processor.h>
+ #endif
++#if REX_PLATFORM_ANDROID
++#include <rex/graphics/vulkan/pipeline_cache.h>
++#endif
+ #include <rex/kernel/xboxkrnl/video.h>
+ #include <rex/logging.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xthread.h>
+ #include <rex/ui/graphics_provider.h>
++#include <rex/ui/loading_progress.h>
++#include <rex/ui/presenter.h>
+ #include <rex/ui/window.h>
+ #include <rex/ui/windowed_app_context.h>
+ 
+@@ -133,7 +138,7 @@ void PumpWindowMessages() {}
+ // Keeps the UI thread pumping OS messages until done is set. Progress goes to
+ // the window title, or to the log when the presenter has no window.
+ void PumpWhileShaderStorageLoads(rex::graphics::CommandProcessor* command_processor,
+-                                 const rex::ui::Presenter* presenter,
++                                 rex::ui::Presenter* presenter,
+                                  const std::atomic<bool>& done) {
+   using Clock = std::chrono::steady_clock;
+   // The window can be closed while waiting, so it's looked up on every pass.
+@@ -144,8 +149,26 @@ void PumpWhileShaderStorageLoads(rex::graphics::CommandProcessor* command_proces
+   const std::string original_title = window ? window->GetTitle() : std::string();
+   auto last_title_update = Clock::now();
+   auto last_log = last_title_update;
++#if REX_PLATFORM_ANDROID
++  // A phone has no window title: the overlay gets the progress and is painted from here, as nothing else runs on this
++  // thread meanwhile. Not for a start that is over at once.
++  const auto start = last_title_update;
++  bool painted = false;
++#endif
+   while (!done.load()) {
+     PumpWindowMessages();
++#if REX_PLATFORM_ANDROID
++    // Without this the screen stays black after a visit to the home screen: nothing would connect to the new surface.
++    if (window) window->HandleSurfaceEventsNow();
++    if (presenter && Clock::now() - start >= std::chrono::seconds(1)) {
++      uint32_t steps_done = 0, steps_total = 0;
++      rex::graphics::vulkan::VulkanPipelineCache::GetShaderStorageProgress(steps_done, steps_total);
++      rex::ui::SetLoadingProgress(steps_total ? float(steps_done) / float(steps_total) : 0.0f);
++      presenter->PaintFromUIThread(true);
++      if (!painted) REXGPU_INFO("Showing the progress of the shaders, {} of {}", steps_done, steps_total);
++      painted = true;
++    }
++#endif
+     window = find_window();
+     ShaderStorageProgress progress = QueryShaderStorageProgress(command_processor);
+     auto now = Clock::now();
+@@ -160,8 +183,19 @@ void PumpWhileShaderStorageLoads(rex::graphics::CommandProcessor* command_proces
+       REXGPU_INFO("Compiling shaders {}/{}, pipelines {}/{}", progress.shaders_done,
+                   progress.shaders_total, progress.pipelines_done, progress.pipelines_total);
+     }
++#if REX_PLATFORM_ANDROID
++    if (painted) {
++      // Often enough for the cog to turn smoothly.
++      std::this_thread::sleep_for(std::chrono::milliseconds(33));
++      continue;
++    }
++#endif
+     std::this_thread::sleep_for(kShaderStorageWaitSlice);
+   }
++#if REX_PLATFORM_ANDROID
++  rex::ui::SetLoadingProgress(-1.0f);
++  if (painted) presenter->PaintFromUIThread(true);
++#endif
+   if (rex::ui::Window* current_window = find_window()) {
+     current_window->SetTitle(original_title);
+   }
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 0401ca0..c3b3413 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -759,9 +759,20 @@ void VulkanPipelineCache::SaveAndroidPipelineCache() {
+ }
+ #endif
+ 
++namespace {
++std::atomic<uint32_t> shader_storage_steps_done{0}, shader_storage_steps_total{0};
++}  // namespace
++
++void VulkanPipelineCache::GetShaderStorageProgress(uint32_t& done, uint32_t& total) {
++  total = shader_storage_steps_total.load(std::memory_order_relaxed);
++  done = std::min(shader_storage_steps_done.load(std::memory_order_relaxed), total);
++}
++
+ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_root,
+                                                   uint32_t title_id, bool blocking) {
+   ShutdownShaderStorage();
++  shader_storage_steps_total.store(0, std::memory_order_relaxed);
++  shader_storage_steps_done.store(0, std::memory_order_relaxed);
+   shader_storage_play_counting.store(false, std::memory_order_relaxed);
+   shader_storage_play_shader_count.store(0, std::memory_order_relaxed);
+   shader_storage_play_pipeline_count.store(0, std::memory_order_relaxed);
+@@ -956,7 +967,11 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   }
+ 
+   // Translate shader modifications needed for stored pipelines.
++  shader_storage_steps_total.store(
++      uint32_t(shader_translations_needed.size() + pipeline_stored_descriptions.size()),
++      std::memory_order_relaxed);
+   for (const std::pair<uint64_t, uint64_t>& translation_needed : shader_translations_needed) {
++    shader_storage_steps_done.fetch_add(1, std::memory_order_relaxed);
+     auto shader_it = shaders_.find(translation_needed.first);
+     if (shader_it == shaders_.end()) {
+       continue;
+@@ -1012,6 +1027,10 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     pipeline_creations.push_back(creation_arguments);
+   }
+ 
++  // Pipelines that need no creation are done.
++  shader_storage_steps_done.fetch_add(
++      uint32_t(pipeline_stored_descriptions.size() - pipeline_creations.size()),
++      std::memory_order_relaxed);
+   if (!pipeline_creations.empty()) {
+     {
+       std::lock_guard<std::mutex> lock(creation_request_lock_);
+@@ -1050,6 +1069,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+         if (EnsurePipelineCreated(pipeline_creations[creation_index])) {
+           created_pipeline_count.fetch_add(1);
+         }
++        shader_storage_steps_done.fetch_add(1, std::memory_order_relaxed);
+       }
+     };
+ 
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 59f9301..61c7ca9 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/guest_output_liveness.h>
++#include <rex/ui/loading_progress.h>
+ #include <rex/ui/presenter.h>
+ #include <rex/ui/window.h>
+ 
+@@ -649,6 +650,12 @@ std::atomic<bool> loading_held{false};
+ bool LoadingHeld() { return loading_held.load(std::memory_order_relaxed); }
+ void SetLoadingHeld(bool held) { loading_held.store(held, std::memory_order_relaxed); }
+ 
++namespace {
++std::atomic<float> loading_progress{-1.0f};
++}  // namespace
++float LoadingProgress() { return loading_progress.load(std::memory_order_relaxed); }
++void SetLoadingProgress(float progress) { loading_progress.store(progress, std::memory_order_relaxed); }
++
+ bool Presenter::RefreshGuestOutput(
+     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
+     uint32_t display_aspect_ratio_y,
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 20033cc..6f5a3a2 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -525,6 +525,20 @@ void WindowSDL::RequestPaintImpl() {
+   if (!SDL_PushEvent(&event)) paint_pending_.store(false, std::memory_order_release);
+ }
+ 
++#if REX_PLATFORM_ANDROID
++void WindowSDL::HandleSurfaceEventsNow() {
++  SDL_PumpEvents();
++  SDL_Event event{};
++  // Minimized, maximized and restored follow each other in the list of events.
++  while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_RESTORED) > 0) {
++    if (event.window.windowID != sdl_window_id_) continue;
++    REXLOG_INFO("Window {} while the UI thread is busy",
++                event.type == SDL_EVENT_WINDOW_RESTORED ? "back on screen" : "left the screen");
++    HandleWindowEvent(event);
++  }
++}
++#endif
++
+ void WindowSDL::HandlePaintEvent() {
+   paint_pending_.store(false, std::memory_order_release);
+   OnPaint();

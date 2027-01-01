@@ -43,6 +43,10 @@
 
 namespace rex::glue::options {
 
+REXCVAR_DEFINE_STRING(gow2_menu_shortcut, "any", "UI",
+                      "Android: the controller buttons that open Device Options: any, hold_select, sticks (L3 + R3) "
+                      "or select_start")
+    .allowed({"any", "hold_select", "sticks", "select_start"});
 REXCVAR_DEFINE_STRING(gow2_menu_language, "auto", "UI", "PC Options menu language: auto, en or es")
     .allowed({"auto", "en", "es"});
 REXCVAR_DEFINE_BOOL(gow2_menu_advanced, false, "UI", "PC Options menu shows the advanced rows");
@@ -95,8 +99,13 @@ Names CompositeNames(std::string_view id) {
   if (id == "gow2_gfx_preset") {
     Names names;
     for (const auto& setting : graphics_quality::Settings()) names.push_back(setting.id);
+#ifdef __ANDROID__
+    names.push_back("anisotropic_override");
+#endif
     return names;
   }
+  if (id == "gow2_gfx_shadows")
+    return Names(std::begin(graphics_quality::kShadowSettings), std::end(graphics_quality::kShadowSettings));
   if (id == "phone_resolution") return {"resolution_scale", "gow2_render_scale"};
   if (id == "phone_framerate") return {"gow2_unlock_fps", "gow2_fps_cap"};
   if (id == "phone_aspect") return {"gow2_widescreen", "present_letterbox"};
@@ -121,6 +130,11 @@ std::string RowValue(std::string_view id, ReadValue read) {
 #else
     return graphics_quality::DetectPreset(read);
 #endif
+  }
+  if (id == "gow2_gfx_shadows") {
+    std::vector<std::string> shadows;
+    for (const auto name : graphics_quality::kShadowSettings) shadows.push_back(read(name));
+    return PhoneShadows(shadows);
   }
   if (id == "phone_resolution") return PhoneResolution(read("resolution_scale"), read("gow2_render_scale"));
   if (id == "phone_framerate") return PhoneFramerate(read("gow2_unlock_fps"), read("gow2_fps_cap"));
@@ -154,6 +168,14 @@ bool SetPhoneResolution(std::string_view value) {
   return SetPair("resolution_scale", resolution_scale, "gow2_render_scale", render_scale);
 }
 
+bool SetPhoneShadows(std::string_view level) {
+  const auto values = PhoneShadowValues(level);
+  if (values.empty()) return false;
+  for (size_t i = 0; i < values.size(); ++i)
+    if (!SetCvar(graphics_quality::kShadowSettings[i], values[i])) return false;
+  return true;
+}
+
 bool SetWindowMode(std::string_view value) {
   if (value == "windowed") return SetCvar("fullscreen", "false");
   if (value == "borderless") return SetPair("fullscreen_exclusive", "false", "fullscreen", "true");
@@ -182,20 +204,30 @@ bool SetUpscaler(std::string_view value) {
 }
 
 bool SetQualityPreset(std::string_view preset) {
-  if (preset != "auto" && preset != "low" && preset != "medium" && preset != "high") return false;
+#ifdef __ANDROID__
+  constexpr bool android = true;
+#else
+  constexpr bool android = false;
+#endif
+  if (preset != "auto" && !(android && preset == "lowest") && preset != "low" && preset != "medium" && preset != "high")
+    return false;
   for (const auto& setting : graphics_quality::Settings()) {
     if (!rex::cvar::GetFlagInfo(setting.id)) return false;
   }
   for (const auto& setting : graphics_quality::Settings()) {
-    const auto value = preset == "auto" ? "auto" : graphics_quality::PresetValue(setting, preset);
+    const auto value = preset == "auto" ? "auto" : graphics_quality::PresetValue(setting, preset, android);
     if (!SetCvar(setting.id, value)) return false;
   }
+#ifdef __ANDROID__
+  if (preset != "auto") return SetCvar("anisotropic_override", graphics_quality::PresetAnisotropy(preset));
+#endif
   return true;
 }
 
 bool SetRow(std::string_view id, std::string_view value) {
   if (IsReadOnly(id)) return false;
   if (id == "gow2_gfx_preset") return SetQualityPreset(value);
+  if (id == "gow2_gfx_shadows") return SetPhoneShadows(value);
   if (id == "phone_resolution") return SetPhoneResolution(value);
   if (id == "phone_framerate") return SetPair("gow2_unlock_fps", "true", "gow2_fps_cap", value);
   if (id == "phone_aspect") {
@@ -468,9 +500,7 @@ std::string CvarValues::Get(std::string_view id) const {
   if (id == "save_dir_effective") return Utf8Path(paths_.user_data_root);
   if (id == "config_path") return Utf8Path(paths_.config_path);
   if (id == "version") return GOW2_VERSION;
-#if defined(__ANDROID__)
-  if (id == "menu_shortcut") return Localized("Gear · L3 + R3", "Engranaje · L3 + R3");
-#else
+#if !defined(__ANDROID__)
   if (id == "menu_shortcut") return "F10 · L3 + R3 · Back + Start";
 #endif
   if (IsReadOnly(id)) return {};
@@ -486,7 +516,7 @@ bool CvarValues::Set(std::string_view id, std::string_view value) {
 std::string CvarValues::Default(std::string_view id) const {
   if (IsReadOnly(id)) return {};
 #if defined(__ANDROID__)
-  if (id == "gow2_gfx_preset") return "low";
+  if (id == "gow2_gfx_preset") return graphics_quality::PhoneDefaultPreset();
 #else
   if (id == "gow2_gfx_preset") return "auto";
 #endif

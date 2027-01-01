@@ -8,12 +8,15 @@
 #include <memory>
 #include "gow2_options_values.h"
 
+struct ImFont;
 struct ImFontAtlas;
 namespace rex::ui { class ImGuiDialog; class ImGuiDrawer; }
 
 namespace rex::glue::options {
 enum class OpenSource : uint8_t { kShortcut, kChord, kGear, kGameMenu };
 void AddOptionsFonts(ImFontAtlas* atlas);
+ImFont* OptionsFont(bool bold);
+ImFont* TypewriterFont();
 void MergeOverlayFontGlyphs(ImFontAtlas* atlas);
 std::unique_ptr<rex::ui::ImGuiDialog> CreateOptionsOverlay(
     rex::ui::ImGuiDrawer* drawer, const GamePaths& paths, bool touch_controls);
@@ -22,4 +25,6 @@ void TogglePcOptions(OpenSource source);
 bool OpenPcOptionsLauncher(std::function<void()> play, std::function<void()> quit);
 void UpdatePcOptionsPaths(const GamePaths& paths);
 void ClosePcOptionsForShutdown();
+// The phone shows another app: writes the open menu's changes to the settings file. From any thread.
+void SaveOpenMenuForAway();
 }

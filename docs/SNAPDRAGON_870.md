@@ -31,7 +31,7 @@ The OnePlus 10T (Adreno 730) runs the game with the driver it ships with.
 
 The app copies the game into its own storage. Once the game starts, you can delete the game folder or `.iso`
 that you put on the phone yourself; the folder takes about 6 GB. Keep a backup on your PC. Do not delete
-`Android/data/io.github.mantst.gow2`: that is the copy the game runs from, and uninstalling the app removes it.
+`Android/data/io.github.mantst.g2native`: that is the copy the game runs from, and uninstalling the app removes it.
 If you copied the game straight into that folder over USB, there is no second copy to delete.
 
 ## Default settings
@@ -78,10 +78,17 @@ phone can take more: try 45, 60 or Unlocked, and a higher game quality.
 - Memory copies move in front of the open render pass instead of cutting it (`vulkan_hoist_uploads`).
 - Vertices are read directly, simple shader maths is shorter, and waiting threads sleep
   (`vulkan_direct_vertex_fetch`, `vulkan_fast_shader_math`, `gow2_gpu_wait_sleep_us`).
+  The shorter maths is for pixel shaders only (value 3): in vertex shaders (value 7, up to 0.4.23.3) it made helicopter
+  blades disappear, because the game relies on infinity times zero being zero.
 - Objects behind walls are left out (`gow2_hide_occluded`, 0.4.23.3). The game draws everything in view, hidden or not.
   The app shrinks the depth of a frame shortly before and leaves out what is surely behind it; moving objects get
   extra room. If something is missing in the picture, set it to `false` and report it.
 - Shaders are built for the one byte order the game's vertices use (`vulkan_specialize_vertex_endian`, 0.4.23.3).
+- The shaders of the story known so far are prepared once, before the first game (`src/data/shader_list.bin`). The
+  list only says where each shader lies in your own game files; how it is made: `tools/shader_list/README.md`.
+- What is prepared is kept for each graphics driver, for the last three used (`4D53082D.<driver>.vkpc`).
+- The textures of a new scene are loaded over a few frames behind the loading picture
+  (`vulkan_async_texture_budget_ms`).
 - On the Adreno 650 and 730, memory that did not change is no longer sent to the GPU again every frame
   (`clear_memory_page_state`, 0.4.23.3). Other phones keep the safe setting: it was made for stretched characters
   seen on an Adreno 740.
