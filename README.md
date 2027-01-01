@@ -33,6 +33,20 @@ The fork's changes were written with Claude Code and tested on the phone by its 
 - 4 GB of memory or less is probably not enough: a tablet with 2.5 GB usable ran out of memory in the menus.
 - You need your own copy of the game, as an extracted folder or an `.iso`. Once the game starts you can delete that copy from the phone.
 
+## If Android does not let you install it
+
+The app is not on Google Play, so Android may warn about it or stop the install. Download it only from [this page's releases](https://github.com/mantst/gears-of-war-2-android/releases); each one comes with a `.sha256` file to check the download against. The app asks only for vibration, network and keeping the screen on.
+
+| Message | What to do |
+|---|---|
+| Your phone is not allowed to install unknown apps | Tap **Settings**, allow it for the browser or file manager you opened the APK with, and go back |
+| App scan recommended (Play Protect) | Choose to scan: the app is sent to Google, and the install can go on if nothing is found |
+| Blocked on a Samsung phone | **Auto Blocker** may be on: Settings > Security and privacy |
+| The developer is not verified | A Google rule that started in some countries in 2026. Android's [advanced flow](https://developer.android.com/developer-verification) for such apps is turned on in the developer options and takes a restart and a 24-hour wait. Installing from a PC with `adb install` needs no wait |
+| App not installed | Free some space. If an app with the same name but another signature is installed, Android refuses this one; uninstalling that app also deletes its saves, so back them up first |
+
+You do not need to turn Play Protect off. If you see another message, please [open an issue](https://github.com/mantst/gears-of-war-2-android/issues) with a screenshot and your phone's model.
+
 ---
 
 *The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.3 is based; settings that differ on Android are listed in the page above.*
