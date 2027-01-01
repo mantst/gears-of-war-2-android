@@ -14,6 +14,23 @@ On a PC, use the [original project](https://github.com/santiquiroz/gears-of-war-
 
 The fork's changes were written with Claude Code and tested on the phone by its owner.
 
+## Phone requirements
+
+| | Minimum | Recommended |
+|---|---|---|
+| Processor | Snapdragon 870 (865 should be similar, untested) | Snapdragon 8+ Gen 1 or newer |
+| Graphics | Adreno 650 | Adreno 730 or newer |
+| Memory | 6 GB | 8 GB or more |
+| Android | 10, 64-bit, Vulkan 1.1 | 13 or newer |
+| Free space for setup | about 14 GB with the game folder on the phone | the same |
+| Space after setup | about 7 GB | the same |
+| Controls | touch screen | gamepad |
+| What to expect | 720p at 30 fps | 720p at 30 fps with more effects |
+
+- The minimum is the slowest phone this was played on, not a hard limit: the app does not refuse weaker ones. Those, and phones without a Snapdragon (MediaTek, Exynos, Tensor), are untested and may be slow or show picture faults. Try 540p there.
+- 4 GB of memory or less is probably not enough: a tablet with 2.5 GB usable ran out of memory in the menus.
+- You need your own copy of the game, as an extracted folder or an `.iso`. Once the game starts you can delete that copy from the phone.
+
 ---
 
 *The original project's README follows. It describes version 0.4.23, on which this fork's 0.4.23.3 is based; settings that differ on Android are listed in the page above.*
